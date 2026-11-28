@@ -1426,6 +1426,141 @@ function installCard() {
     h('div', null, h('b', null, 'Instalar na tela inicial'), h('small', null, installPrompt ? 'Instale com um toque' : 'Tenha o Recly como um app no seu celular')), h('span', { class: 'ig-go' }, '›'));
 }
 
+// Lembretes no celular (Web Push). O servidor só recebe: a assinatura do aparelho, o fuso, o horário
+// escolhido e um resumo (cartões pendentes nos próximos dias, sequência e último dia de estudo).
+const Remind = (() => {
+  const DEF = { on: false, hour: 19, streak: true };
+  const prefs = () => ({ ...DEF, ...(Store.getPref('remind', null) || {}) });
+  const setPrefs = p => Store.setPref('remind', { ...prefs(), ...p });
+  const tz = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Sao_Paulo'; } catch (e) { return 'America/Sao_Paulo'; } };
+  const hasApi = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+  /** 'ok' | 'ios-install' | 'unsupported' | 'denied' */
+  function support() {
+    const pf = typeof platformInfo === 'function' ? platformInfo() : { ios: false };
+    if (pf.ios && !isStandalone()) return 'ios-install';
+    if (!hasApi()) return 'unsupported';
+    if (Notification.permission === 'denied') return 'denied';
+    return 'ok';
+  }
+  const b64ToBytes = s => { s = s.replace(/-/g, '+').replace(/_/g, '/'); const bin = atob(s + '='.repeat((4 - s.length % 4) % 4)); return Uint8Array.from(bin, c => c.charCodeAt(0)); };
+  async function registration() {
+    const reg = await Promise.race([navigator.serviceWorker.ready, new Promise((_, rej) => setTimeout(() => rej(new Error('O app ainda está terminando de instalar. Tente de novo em alguns segundos.')), 8000))]);
+    return reg;
+  }
+  async function currentSub() { try { if (!hasApi()) return null; const reg = await registration(); return await reg.pushManager.getSubscription(); } catch (e) { return null; } }
+
+  /** Resumo enviado ao servidor para ele decidir o texto do lembrete. */
+  async function state() {
+    const s = await Store.stats();
+    const counts = Store.counts(), decks = Store.deckList();
+    let pend0 = 0; for (const r of rootsOf(decks)) pend0 += dueOf(counts, r);
+    const pend = [pend0]; for (let k = 1; k < 7; k++) pend.push(pend[k - 1] + (s.forecast[k] || 0));
+    const days = [...s.per.keys()], last = days.length ? Math.max(...days) : null;
+    const ds = d => new Date(d * 86400000).toISOString().slice(0, 10);
+    return { date: ds(s.todayDay), pend, last: last == null ? null : ds(last), streak: s.streak, goal: Store.getPref('goal', 50) };
+  }
+
+  async function enable() {
+    const sup = support();
+    if (sup === 'ios-install') { await alertBox('No iPhone, as notificações só funcionam com o Recly instalado na tela inicial. Instale e ative os lembretes por lá.', 'Instale o app'); installApp(); return false; }
+    if (sup === 'unsupported') { alertBox('Este navegador não aceita notificações. Use o Chrome no Android ou o app instalado no iPhone.', 'Sem suporte'); return false; }
+    // o pedido de permissão precisa vir direto do toque
+    const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+    if (perm !== 'granted') { deniedHelp(); return false; }
+    const b = busy('Ativando lembretes…');
+    try {
+      const reg = await registration();
+      const { key } = await Cloud.api('/push/key');
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(key) });
+      const p = prefs();
+      await Cloud.api('/push/subscribe', 'POST', { sub: sub.toJSON(), tz: tz(), hour: p.hour, streak: p.streak, state: await state() });
+      await setPrefs({ on: true, asked: true }); localStorage.setItem('recly.pushSync', String(Date.now()));
+      b.close(); return true;
+    } catch (e) { b.close(); alertBox(e.message || 'Não foi possível ativar agora. Verifique a internet e tente de novo.', 'Lembretes'); return false; }
+  }
+  async function disable() {
+    const sub = await currentSub();
+    if (sub) { try { await Cloud.api('/push/unsubscribe', 'POST', { endpoint: sub.endpoint }); } catch (e) { /* ignora */ } try { await sub.unsubscribe(); } catch (e) { /* ignora */ } }
+    await setPrefs({ on: false });
+  }
+  /** Atualiza horário/opções no servidor. */
+  async function update(p) {
+    await setPrefs(p);
+    const sub = await currentSub(); if (!sub || !prefs().on) return;
+    const q = prefs();
+    try { await Cloud.api('/push/subscribe', 'POST', { sub: sub.toJSON(), tz: tz(), hour: q.hour, streak: q.streak, state: await state() }); } catch (e) { toast('Sem conexão: o horário será atualizado depois'); }
+  }
+  /** Mantém o resumo em dia (chamado ao sair do estudo, ao fechar e ao abrir o app). */
+  let syncing = false;
+  async function sync(force = false) {
+    if (syncing || !prefs().on || !hasApi() || Notification.permission !== 'granted') return;
+    const last = +(localStorage.getItem('recly.pushSync') || 0);
+    if (!force && Date.now() - last < 5 * 60000) return;
+    syncing = true;
+    try {
+      const sub = await currentSub(); if (!sub) return;
+      const r = await Cloud.api('/push/state', 'POST', { endpoint: sub.endpoint, tz: tz(), state: await state() });
+      if (r && r.known === false) { const q = prefs(); await Cloud.api('/push/subscribe', 'POST', { sub: sub.toJSON(), tz: tz(), hour: q.hour, streak: q.streak, state: await state() }); }
+      localStorage.setItem('recly.pushSync', String(Date.now()));
+    } catch (e) { /* tenta depois */ } finally { syncing = false; }
+  }
+  async function test() {
+    const sub = await currentSub(); if (!sub) { toast('Ative os lembretes primeiro'); return; }
+    try { await Cloud.api('/push/test', 'POST', { endpoint: sub.endpoint }); toast('Notificação de teste enviada 📲'); }
+    catch (e) { alertBox(e.message, 'Teste'); }
+  }
+  function deniedHelp() {
+    const pf = typeof platformInfo === 'function' ? platformInfo() : {};
+    alertBox(pf.ios ? 'As notificações do Recly estão bloqueadas. Abra Ajustes › Notificações › Recly e ative "Permitir Notificações".'
+      : 'As notificações do Recly estão bloqueadas. Toque no cadeado ao lado do endereço (ou em Configurações do site) › Notificações › Permitir.', 'Notificações bloqueadas');
+  }
+
+  // ---------- interface ----------
+  const BELL = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>';
+  const sw = (on, onchange, label) => h('label', { class: 'switch' }, h('input', { type: 'checkbox', checked: on, 'aria-label': label, onchange: e => onchange(e.target.checked, e.target) }), h('span', { class: 'sl' }));
+  const hh = n => String(n).padStart(2, '0') + ':00';
+  /** Cartão "Lembretes" da aba Mais. */
+  function card() {
+    const el = h('div', { class: 'card2 rm-card' });
+    async function paint() {
+      const p = prefs(), sup = support(), sub = p.on ? await currentSub() : null, on = !!(p.on && sub && sup === 'ok');
+      el.innerHTML = '';
+      el.append(h('div', { class: 'rm-head' }, h('span', { class: 'rm-ic' + (on ? ' on' : ''), html: BELL }),
+        h('div', { class: 'rm-tt' }, h('h3', null, 'Lembretes'), h('small', null, on ? `Todo dia às ${hh(p.hour)}, se você ainda não estudou` : 'Receba um aviso no celular na hora de revisar')),
+        sup === 'ok' ? sw(on, async (v, inp) => { inp.disabled = true; if (v) { const r = await enable(); if (r) { toast('Lembretes ativados 🔔'); } } else { await disable(); toast('Lembretes desativados'); } paint(); }, 'Ativar lembretes') : null));
+      if (sup === 'ios-install') el.append(h('div', { class: 'rm-note' }, h('p', null, 'No iPhone, os lembretes funcionam com o Recly ', h('b', null, 'instalado na tela inicial'), ' (iOS 16.4 ou mais novo).'), h('button', { class: 'btn primary', onclick: installApp }, 'Como instalar')));
+      else if (sup === 'unsupported') el.append(h('p', { class: 'muted' }, 'Este navegador não aceita notificações. No Android use o Chrome; no iPhone, o app instalado na tela inicial.'));
+      else if (sup === 'denied') el.append(h('div', { class: 'rm-note' }, h('p', null, 'As notificações estão bloqueadas para o Recly.'), h('button', { class: 'btn', onclick: deniedHelp }, 'Como liberar')));
+      else if (on) {
+        const sel = h('select', { class: 'input rm-sel', 'aria-label': 'Horário do lembrete', onchange: async e => { await update({ hour: +e.target.value }); toast(`Lembrete às ${hh(+e.target.value)}`); paint(); } },
+          [...Array(18).keys()].map(i => i + 6).map(x => h('option', { value: x, selected: x === p.hour }, hh(x))));
+        el.append(h('div', { class: 'rm-opts' },
+          h('div', { class: 'frow' }, h('span', null, 'Horário do lembrete', h('small', null, 'Só chega se você ainda não tiver estudado no dia')), sel),
+          h('div', { class: 'frow' }, h('span', null, 'Sequência em risco', h('small', null, 'Aviso às 21h quando sua sequência de dias está para acabar')), sw(p.streak, async v => { await update({ streak: v }); }, 'Aviso de sequência')),
+          h('div', { class: 'rm-prev' }, h('span', { class: 'rm-pic' }, h('img', { src: 'icon-192.png', alt: '' })), h('div', null, h('b', null, 'Recly'), h('div', null, h('b', null, '🔥 Sequência de 12 dias')), h('div', { class: 'muted s' }, '48 cartões para hoje. Não deixe o fogo apagar!')), h('span', { class: 'muted s' }, 'agora')),
+          h('button', { class: 'btn', onclick: test }, '📲 Enviar notificação de teste')));
+      } else el.append(h('ul', { class: 'rm-why' }, h('li', null, '⏰ No horário que você escolher'), h('li', null, '🔥 Aviso quando a sequência estiver em risco'), h('li', null, '🤫 Nada de spam: só se você ainda não estudou')));
+    }
+    paint();
+    return el;
+  }
+  /** Convite único depois de uma sessão de estudo. */
+  function maybeAsk() {
+    const p = prefs();
+    if (p.on || p.asked || support() !== 'ok') return;
+    setPrefs({ asked: true });
+    const m = modal([h('div', { class: 'rm-ask' },
+      h('span', { class: 'rm-ic big on', html: BELL }),
+      h('h3', null, 'Quer um lembrete diário?'),
+      h('p', { class: 'muted' }, 'O Recly te avisa no horário que você escolher, só nos dias em que você ainda não estudou. Dá para mudar ou desligar quando quiser em Mais.'),
+      h('div', { class: 'col' },
+        h('button', { class: 'btn primary big', onclick: async () => { m.close(); if (await enable()) { toast('Lembretes ativados 🔔 (todo dia às 19:00)'); } } }, 'Ativar lembretes'),
+        h('button', { class: 'btn', onclick: () => m.close() }, 'Agora não')))]);
+  }
+  return { support, enable, disable, update, sync, test, card, maybeAsk, state, prefs };
+})();
+
 // Interface: utilitários, lista de baralhos e tela de estudo.
 const $ = (s, el = document) => el.querySelector(s);
 function h(tag, props, ...kids) {
@@ -1662,7 +1797,7 @@ function startStudy(deck, mode = 'normal') {
   };
   window.addEventListener('message', onMsg);
 
-  function exit() { document.removeEventListener('keydown', onKey); window.removeEventListener('message', onMsg); if (audio) audio.pause(); root.remove(); refresh(); Cloud.sync(true); }
+  function exit() { document.removeEventListener('keydown', onKey); window.removeEventListener('message', onMsg); if (audio) audio.pause(); root.remove(); refresh(); Cloud.sync(true); Remind.sync(true); const studied = history.length > 0; Achv.after(shown => { if (!shown && studied) Remind.maybeAsk(); }); }
   const sibling = id => c => c.nid !== id;
   function pick() {
     const now = Sched.nowSec();
@@ -1992,7 +2127,7 @@ function annotationSheet(card, onDone = () => {}, entryArg = null) {
     if (!text) { ta.focus(); toast('Escreva a anotação primeiro'); return; }
     const e = await Store.saveAnnotation(card, text, live ? { q: live.q, a: live.a, css: live.css } : null);
     if (e.back && e.q) delete e.back;
-    m.close(); toast(entry ? 'Anotação atualizada' : '📒 Salvo no caderno'); onDone(e);
+    m.close(); toast(entry ? 'Anotação atualizada' : '📒 Salvo no caderno'); onDone(e); if (!entry && !document.querySelector('.study')) Achv.after(); // no estudo, comemora ao sair
   };
   const m = modal([
     h('div', { class: 'nb-head' }, h('span', { class: 'nb-ic', html: PENCIL_SVG }), h('h3', null, entry ? 'Editar anotação' : 'Nova anotação')),
@@ -2207,6 +2342,7 @@ async function viewMore(v) {
   const standalone = window.navigator.standalone || matchMedia('(display-mode: standalone)').matches;
   v.append(h('header', { class: 'top' }, h('h1', null, 'Mais')),
     installCard(),
+    Remind.card(),
     h('div', { class: 'card2' }, h('h3', null, 'Backup'),
       h('p', { class: 'muted' }, 'Os dados ficam só neste aparelho. Faça backup de tempos em tempos (e antes de limpar dados do Safari).'),
       h('div', { class: 'col' },
@@ -2322,6 +2458,7 @@ async function viewStats(v) {
     h('div', { class: 'hero-r', onclick: async () => { const x = await promptBox('Meta diária (cartões por dia)', String(goal), 'ex.: 50'); const g = parseInt(x, 10); if (g > 0) { await Store.setPref('goal', g); go('stats'); } } },
       h('div', { html: ringSVG(pct, n, `de ${goal} hoje`) }), h('div', { class: 'goal-edit' }, 'Meta ✎'))));
 
+  const achCard = await Achv.summaryCard(); if (currentTab !== 'stats') return; v.append(achCard);
   v.append(h('div', { class: 'card2' }, h('div', { class: 'row between' }, h('h3', null, 'Últimos 7 dias'), h('span', { class: 'muted' }, `${[...Array(7).keys()].filter(i => s.per.has(s.todayDay - i)).length}/7 dias`)), weekStrip(s)));
 
   const hmCard = h('div', { class: 'card2' }, h('div', { class: 'row between' }, h('h3', null, 'Constância'), h('span', { class: 'muted' }, `${hm.active} dias em 12 semanas`)),
@@ -2497,6 +2634,301 @@ function shareCard(s, goal, startKind) {
         h('button', { class: 'btn', onclick: () => { phraseSeed++; redraw(); } }, '💬 Trocar frase')),
       h('button', { class: 'btn', onclick: () => m.close() }, 'Fechar'))], { full: true });
 }
+
+// Conquistas: medalhas em 5 níveis por categoria + especiais. Tudo calculado no aparelho a partir
+// do histórico de revisões; nada é enviado a lugar nenhum.
+const Achv = (() => {
+  const TIERS = [
+    { k: 'bronze', name: 'Bronze', ring: ['#fed7aa', '#c2410c', '#7c2d12', '#fdba74'], disc: ['#f97316', '#7c2d12'], glow: '#f97316' },
+    { k: 'prata', name: 'Prata', ring: ['#ffffff', '#94a3b8', '#475569', '#e2e8f0'], disc: ['#a3b1c6', '#334155'], glow: '#cbd5e1' },
+    { k: 'ouro', name: 'Ouro', ring: ['#fef9c3', '#eab308', '#854d0e', '#fde047'], disc: ['#fbbf24', '#92400e'], glow: '#facc15' },
+    { k: 'platina', name: 'Platina', ring: ['#ecfeff', '#22d3ee', '#155e75', '#a5f3fc'], disc: ['#22d3ee', '#164e63'], glow: '#22d3ee' },
+    { k: 'diamante', name: 'Diamante', ring: ['#fae8ff', '#c084fc', '#6b21a8', '#f0abfc'], disc: ['#c084fc', '#4c1d95'], glow: '#c084fc' },
+  ];
+  const ICON = {
+    flame: 'M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z',
+    layers: 'M12 2 2 7l10 5 10-5-10-5Z|m2 17 10 5 10-5|m2 12 10 5 10-5',
+    cap: 'M22 10 12 5 2 10l10 5 10-5Z|M6 12v5c3 3 9 3 12 0v-5',
+    target: 'M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20Z|M12 6a6 6 0 1 0 0 12a6 6 0 1 0 0-12Z|M12 10a2 2 0 1 0 0 4a2 2 0 1 0 0-4Z',
+    zap: 'M13 2 3 14h9l-1 8 10-12h-9l1-8z',
+    check: 'M22 11.08V12a10 10 0 1 1-5.93-9.14|M22 4 12 14.01l-3-3',
+    clock: 'M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20Z|M12 6v6l4 2',
+    pencil: 'M12 20h9|M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z',
+    rocket: 'M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z|m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z|M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0|M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5',
+    calendar: 'M8 2v4|M16 2v4|M3 10h18|M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z|m9 16 2 2 4-4',
+    sunrise: 'M12 2v8|m4.93 10.93 1.41 1.41|M2 18h2|M20 18h2|m19.07 10.93-1.41 1.41|M22 22H2|m8 6 4-4 4 4|M16 18a4 4 0 0 0-8 0',
+    moon: 'M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z',
+    trend: 'M22 7 13.5 15.5 8.5 10.5 2 17|M16 7h6v6',
+    lock: 'M7 11V7a5 5 0 0 1 10 0v4|M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z',
+  };
+  const fmt = n => Math.round(n).toLocaleString('pt-BR');
+  const plural = (n, a, b) => `${fmt(n)} ${n === 1 ? a : b}`;
+  // Categorias com 5 níveis (Bronze → Diamante)
+  const CATS = [
+    { id: 'streak', name: 'Constância', icon: 'flame', m: 'bestStreak', thr: [3, 7, 30, 100, 365], d: n => `${plural(n, 'dia seguido', 'dias seguidos')} de estudo`, v: n => plural(n, 'dia', 'dias') + ' (recorde)' },
+    { id: 'reviews', name: 'Revisões', icon: 'layers', m: 'reviews', thr: [100, 1000, 5000, 20000, 50000], d: n => `${fmt(n)} revisões feitas`, v: n => plural(n, 'revisão', 'revisões') },
+    { id: 'mastery', name: 'Domínio', icon: 'cap', m: 'mature', thr: [25, 250, 1000, 3000, 8000], d: n => `${plural(n, 'cartão dominado', 'cartões dominados')} (21+ dias)`, v: n => plural(n, 'cartão dominado', 'cartões dominados') },
+    { id: 'goals', name: 'Metas batidas', icon: 'target', m: 'goalDays', thr: [1, 7, 30, 100, 250], d: n => `Bateu a meta diária em ${plural(n, 'dia', 'dias')}`, v: n => plural(n, 'dia', 'dias') + ' com a meta batida' },
+    { id: 'marathon', name: 'Maratona', icon: 'zap', m: 'maxDay', thr: [100, 250, 500, 1000, 2000], d: n => `${fmt(n)} revisões em um único dia`, v: n => `${fmt(n)} revisões no melhor dia` },
+    { id: 'precision', name: 'Precisão', icon: 'check', m: 'bestAcc', thr: [80, 85, 90, 95, 98], d: n => `${n}% de acerto em 7 dias (mín. 150 revisões)`, v: n => n ? `${n}% na melhor semana` : 'Sem semana com 150+ revisões', unit: '%' },
+    { id: 'time', name: 'Dedicação', icon: 'clock', m: 'hours', thr: [1, 10, 50, 200, 500], d: n => `${plural(n, 'hora', 'horas')} de estudo no total`, v: n => `${n < 10 ? n.toLocaleString('pt-BR', { maximumFractionDigits: 1 }) : fmt(n)} h de estudo` },
+    { id: 'notes', name: 'Caderno', icon: 'pencil', m: 'notes', thr: [1, 10, 30, 100, 250], d: n => `${plural(n, 'anotação', 'anotações')} no caderno`, v: n => plural(n, 'anotação', 'anotações') },
+  ];
+  // Especiais (um nível só)
+  const SPECIAL = [
+    { id: 'first', name: 'Primeiro passo', icon: 'rocket', d: 'Fez a primeira revisão no Recly', ok: m => m.reviews >= 1, c: ['#e0e7ff', '#6366f1', '#312e81', '#c7d2fe'], disc: ['#818cf8', '#312e81'] },
+    { id: 'perfect', name: 'Semana perfeita', icon: 'calendar', d: 'Bateu a meta 7 dias seguidos', ok: m => m.goalRun >= 7, c: ['#dcfce7', '#22c55e', '#14532d', '#bbf7d0'], disc: ['#4ade80', '#14532d'] },
+    { id: 'early', name: 'Madrugador', icon: 'sunrise', d: '30 revisões antes das 7h em um dia', ok: m => m.early, c: ['#ffedd5', '#fb923c', '#9a3412', '#fed7aa'], disc: ['#fdba74', '#9a3412'] },
+    { id: 'night', name: 'Coruja', icon: 'moon', d: '30 revisões depois das 23h em um dia', ok: m => m.night, c: ['#e0e7ff', '#818cf8', '#1e1b4b', '#c7d2fe'], disc: ['#6366f1', '#1e1b4b'] },
+    { id: 'comeback', name: 'Volta por cima', icon: 'trend', d: 'Voltou a estudar depois de 7+ dias parado', ok: m => m.comeback, c: ['#fce7f3', '#ec4899', '#831843', '#fbcfe8'], disc: ['#f472b6', '#831843'] },
+  ];
+  const TOTAL = CATS.length * TIERS.length + SPECIAL.length;
+
+  // ---------- métricas ----------
+  async function metrics() {
+    const logs = await Store.rawRevlog(), goal = Store.getPref('goal', 50);
+    const per = new Map(); let ms = 0;
+    for (const r of logs) {
+      const sec = r.id / 1000, d = Sched.dayOf(sec), hr = new Date(r.id).getHours();
+      let e = per.get(d); if (!e) per.set(d, e = { n: 0, ok: 0, early: 0, night: 0 });
+      e.n++; if (r.ease > 1) e.ok++; ms += r.time || 0;
+      if (hr >= 4 && hr < 7) e.early++; if (hr >= 23 || hr < 4) e.night++;
+    }
+    const days = [...per.keys()].sort((a, b) => a - b);
+    let best = 0, run = 0, goalDays = 0, goalRun = 0, gr = 0, maxDay = 0, early = false, night = false, comeback = false, prev = null, prevGoal = null;
+    for (const d of days) {
+      const e = per.get(d);
+      run = prev !== null && d === prev + 1 ? run + 1 : 1; best = Math.max(best, run);
+      if (prev !== null && d - prev >= 8) comeback = true;
+      if (e.n >= goal) { goalDays++; gr = prevGoal !== null && d === prevGoal + 1 ? gr + 1 : 1; goalRun = Math.max(goalRun, gr); prevGoal = d; }
+      maxDay = Math.max(maxDay, e.n); if (e.early >= 30) early = true; if (e.night >= 30) night = true;
+      prev = d;
+    }
+    let bestAcc = 0;
+    if (days.length) for (let start = days[0]; start <= days[days.length - 1]; start++) {
+      let n = 0, ok = 0; for (let d = start; d < start + 7; d++) { const e = per.get(d); if (e) { n += e.n; ok += e.ok; } }
+      if (n >= 150) bestAcc = Math.max(bestAcc, Math.floor(ok * 100 / n));
+    }
+    let mature = 0; for (const c of Store.S.cards.values()) if (c.queue === 2 && c.ivl >= 21) mature++;
+    return { bestStreak: best, reviews: logs.length, mature, goalDays, goalRun, maxDay, bestAcc, hours: ms / 3600000, notes: Store.S.notebook.length, early, night, comeback };
+  }
+
+  // ---------- estado salvo ----------
+  const load = () => Store.getPref('achv', null);
+  async function save(st) { await Store.setPref('achv', st); }
+  const keyOf = (cat, i) => `${cat}:${i}`;
+
+  /** Lista completa com status. */
+  async function list() {
+    const m = await metrics(), st = load() || { unlocked: {} }, U = st.unlocked || {};
+    const cats = CATS.map(c => {
+      const val = m[c.m];
+      const tiers = c.thr.map((t, i) => ({ i, tier: TIERS[i], thr: t, done: val >= t, at: U[keyOf(c.id, i)] || null }));
+      const level = tiers.filter(t => t.done).length; // 0..5
+      const next = level < 5 ? tiers[level] : null, prevThr = level ? c.thr[level - 1] : 0;
+      const pct = next ? Math.max(0, Math.min(1, (val - (c.unit ? 0 : prevThr)) / (next.thr - (c.unit ? 0 : prevThr)))) : 1;
+      return { ...c, val, tiers, level, next, pct };
+    });
+    const specials = SPECIAL.map(s => ({ ...s, done: !!s.ok(m), at: U['x:' + s.id] || null }));
+    const count = cats.reduce((n, c) => n + c.level, 0) + specials.filter(s => s.done).length;
+    return { m, cats, specials, count, total: TOTAL };
+  }
+
+  /** Verifica novas conquistas. Na primeira vez marca tudo em silêncio. Retorna as novas. */
+  async function check() {
+    const L = await list(), st = load(), first = !st;
+    const U = { ...((st && st.unlocked) || {}) }, fresh = [], t = Date.now();
+    for (const c of L.cats) for (const tr of c.tiers) if (tr.done && !U[keyOf(c.id, tr.i)]) { U[keyOf(c.id, tr.i)] = t; fresh.push({ type: 'cat', cat: c, tier: tr }); }
+    for (const s of L.specials) if (s.done && !U['x:' + s.id]) { U['x:' + s.id] = t; fresh.push({ type: 'special', s }); }
+    if (fresh.length || first) await save({ unlocked: U, since: (st && st.since) || t });
+    return first ? [] : fresh;
+  }
+
+  // ---------- medalha (SVG) ----------
+  let gid = 0;
+  const iconPaths = (name, attrs) => ICON[name].split('|').map(d => `<path d="${d}" ${attrs}/>`).join('');
+  /** Medalha em SVG. pal = { ring:[4], disc:[2] }. */
+  function medalSVG(pal, icon, { size = 96, locked = false, ribbon = true } = {}) {
+    const id = 'md' + (++gid), r = pal.ring, dc = pal.disc;
+    const pts = []; for (let i = 0; i < 32; i++) { const a = Math.PI * 2 * i / 32, rad = i % 2 ? 44 : 47.5; pts.push(`${(60 + rad * Math.cos(a)).toFixed(2)},${(58 + rad * Math.sin(a)).toFixed(2)}`); }
+    return `<svg class="medal-svg${locked ? ' locked' : ''}" viewBox="0 0 120 130" width="${size}" height="${size * 130 / 120}" aria-hidden="true">
+<defs><linearGradient id="${id}r" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${r[0]}"/><stop offset=".35" stop-color="${r[1]}"/><stop offset=".7" stop-color="${r[2]}"/><stop offset="1" stop-color="${r[3]}"/></linearGradient>
+<radialGradient id="${id}d" cx=".35" cy=".3" r=".85"><stop offset="0" stop-color="${dc[0]}"/><stop offset="1" stop-color="${dc[1]}"/></radialGradient>
+<linearGradient id="${id}s" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".55"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient></defs>
+${ribbon ? `<path d="M40 88 30 126l14-7 9 11 7-34Z" fill="${r[2]}"/><path d="M80 88l10 38-14-7-9 11-7-34Z" fill="${r[1]}"/>` : ''}
+<polygon points="${pts.join(' ')}" fill="url(#${id}r)"/>
+<circle cx="60" cy="58" r="36" fill="url(#${id}d)" stroke="${r[0]}" stroke-opacity=".7" stroke-width="1.5"/>
+<circle cx="60" cy="58" r="31" fill="none" stroke="#fff" stroke-opacity=".18" stroke-width="1"/>
+<g transform="translate(43 41) scale(1.42)" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${iconPaths(icon, '')}</g>
+<ellipse cx="50" cy="38" rx="22" ry="11" fill="url(#${id}s)" transform="rotate(-25 50 38)"/>
+${locked ? `<g transform="translate(78 76)"><circle r="13" fill="#64748b" stroke="#fff" stroke-width="2"/><g transform="translate(-7 -7.5) scale(.6)" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">${iconPaths('lock', '')}</g></g>` : ''}
+</svg>`;
+  }
+  const palOf = it => it.type === 'special' || it.c ? { ring: (it.s || it).c, disc: (it.s || it).disc } : it.tier.tier;
+  function medalFor(item, opts) {
+    if (item.type === 'special') return medalSVG({ ring: item.s.c, disc: item.s.disc }, item.s.icon, opts);
+    return medalSVG(item.tier.tier, item.cat.icon, opts);
+  }
+  const itemTitle = it => it.type === 'special' ? it.s.name : `${it.cat.name} · ${it.tier.tier.name}`;
+  const itemDesc = it => it.type === 'special' ? it.s.d : it.cat.d(it.tier.thr);
+  const itemGlow = it => it.type === 'special' ? it.s.c[1] : it.tier.tier.glow;
+
+  // ---------- comemoração ----------
+  function celebrate(fresh, onDone = () => {}) {
+    if (!fresh.length) return onDone();
+    const order = [...fresh].sort((a, b) => (b.type === 'cat' ? b.tier.i : 1.5) - (a.type === 'cat' ? a.tier.i : 1.5));
+    let i = 0;
+    const box = h('div', { class: 'ach-cel' });
+    const ov = h('div', { class: 'overlay ach-ov' }, box);
+    const close = () => { ov.remove(); onDone(); };
+    function paint() {
+      const it = order[i], glow = itemGlow(it);
+      box.innerHTML = '';
+      const conf = h('div', { class: 'ach-conf' });
+      for (let k = 0; k < 26; k++) conf.append(h('i', { style: `--x:${(Math.random() * 2 - 1).toFixed(2)};--d:${(0.6 + Math.random() * 0.9).toFixed(2)}s;--r:${Math.round(Math.random() * 360)}deg;background:${['#facc15', '#60a5fa', '#f472b6', '#34d399', glow][k % 5]};left:${(10 + Math.random() * 80).toFixed(1)}%` }));
+      box.style.setProperty('--glow', glow);
+      box.append(...[conf,
+        h('div', { class: 'ach-kicker' }, 'Conquista desbloqueada'),
+        h('div', { class: 'ach-medal', html: medalFor(it, { size: 168 }) }),
+        h('h2', { class: 'ach-title' }, itemTitle(it)),
+        h('p', { class: 'ach-desc' }, itemDesc(it)),
+        order.length > 1 ? h('div', { class: 'ach-more' }, `${i + 1} de ${order.length} novas conquistas`) : null,
+        h('div', { class: 'col ach-btns' },
+          h('button', { class: 'btn primary big', onclick: () => shareAchievement(it) }, '📸 Compartilhar nos stories'),
+          i < order.length - 1 ? h('button', { class: 'btn big', onclick: () => { i++; paint(); } }, 'Próxima conquista ›')
+            : h('div', { class: 'grid2' }, h('button', { class: 'btn', onclick: () => { close(); openPage(); } }, 'Ver todas'), h('button', { class: 'btn', onclick: close }, 'Continuar')))].filter(Boolean));
+    }
+    paint();
+    document.body.append(ov);
+  }
+
+  // ---------- imagem para os stories (1080×1920) ----------
+  const SW = 1080, SH = 1920;
+  function svgImage(svg) {
+    return new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg.replace('<svg ', '<svg xmlns="http://www.w3.org/2000/svg" ')); });
+  }
+  function wrapText(ctx, str, maxW) {
+    const words = str.split(' '), lines = []; let cur = '';
+    for (const w of words) { const t = cur ? cur + ' ' + w : w; if (ctx.measureText(t).width > maxW && cur) { lines.push(cur); cur = w; } else cur = t; }
+    if (cur) lines.push(cur); return lines;
+  }
+  async function drawStory(cv, it, L) {
+    cv.width = SW; cv.height = SH; const ctx = cv.getContext('2d'), glow = itemGlow(it);
+    const F = '-apple-system, "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+    const bg = ctx.createLinearGradient(0, 0, 0, SH); bg.addColorStop(0, '#0b1226'); bg.addColorStop(0.55, '#070b16'); bg.addColorStop(1, '#05070d');
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, SW, SH);
+    const halo = (x, y, r, c, a) => { const g = ctx.createRadialGradient(x, y, 0, x, y, r); g.addColorStop(0, c); g.addColorStop(1, 'transparent'); ctx.globalAlpha = a; ctx.fillStyle = g; ctx.fillRect(x - r, y - r, r * 2, r * 2); ctx.globalAlpha = 1; };
+    halo(540, 780, 620, glow, 0.38); halo(120, 1700, 520, '#3b82f6', 0.22); halo(980, 240, 420, '#8b5cf6', 0.2);
+    // raios de luz
+    ctx.save(); ctx.translate(540, 780); ctx.globalAlpha = 0.045; ctx.fillStyle = '#fff';
+    for (let k = 0; k < 18; k++) { ctx.rotate(Math.PI * 2 / 18); ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(-38, -900); ctx.lineTo(38, -900); ctx.closePath(); ctx.fill(); }
+    ctx.restore();
+    const tx = (s, x, y, size, w = 700, color = '#f8fafc', align = 'center', ls = 0) => { ctx.font = `${w} ${size}px ${F}`; ctx.fillStyle = color; ctx.textAlign = align; if ('letterSpacing' in ctx) ctx.letterSpacing = ls + 'px'; ctx.fillText(s, x, y); if ('letterSpacing' in ctx) ctx.letterSpacing = '0px'; };
+    // marca
+    ctx.fillStyle = '#3b82f6'; rr(ctx, 80, 110, 74, 74, 20); ctx.fill();
+    ctx.fillStyle = 'rgba(219,234,254,.95)'; rr(ctx, 104, 128, 38, 27, 6); ctx.fill(); ctx.fillStyle = '#fff'; rr(ctx, 96, 142, 38, 27, 6); ctx.fill();
+    tx('Recly', 174, 164, 50, 700, '#e2e8f0', 'left');
+    tx('CONQUISTA DESBLOQUEADA', 540, 390, 34, 700, '#cbd5e1', 'center', 8);
+    const im = await svgImage(medalFor(it, { size: 520 }));
+    ctx.save(); ctx.shadowColor = glow; ctx.shadowBlur = 90; ctx.drawImage(im, 540 - 260, 470, 520, 563); ctx.restore();
+    ctx.font = `800 92px ${F}`;
+    const title = it.type === 'special' ? it.s.name : it.cat.name;
+    tx(title, 540, 1150, title.length > 14 ? 84 : 96, 800);
+    if (it.type === 'cat') {
+      const lab = 'NÍVEL ' + it.tier.tier.name.toUpperCase(); ctx.font = `800 34px ${F}`; const w = ctx.measureText(lab).width + 70;
+      ctx.fillStyle = glow; ctx.globalAlpha = 0.18; rr(ctx, 540 - w / 2, 1192, w, 66, 33); ctx.fill(); ctx.globalAlpha = 1;
+      ctx.strokeStyle = glow; ctx.lineWidth = 2; rr(ctx, 540 - w / 2, 1192, w, 66, 33); ctx.stroke();
+      tx(lab, 540, 1237, 32, 800, '#fff', 'center', 4);
+    }
+    ctx.font = `500 44px ${F}`; const lines = wrapText(ctx, itemDesc(it), 820);
+    lines.forEach((l, k) => tx(l, 540, 1350 + k * 60, 44, 500, '#cbd5e1'));
+    // progresso geral
+    const y = 1560; ctx.fillStyle = 'rgba(255,255,255,.07)'; rr(ctx, 140, y, 800, 150, 36); ctx.fill(); ctx.strokeStyle = 'rgba(255,255,255,.14)'; ctx.lineWidth = 2; rr(ctx, 140, y, 800, 150, 36); ctx.stroke();
+    tx(`${L.count} de ${L.total}`, 200, y + 70, 54, 800, '#fff', 'left'); tx('conquistas no Recly', 200, y + 115, 32, 500, '#94a3b8', 'left');
+    const bw = 300, bx = 600, by = y + 66; ctx.fillStyle = 'rgba(255,255,255,.12)'; rr(ctx, bx, by, bw, 18, 9); ctx.fill();
+    const g2 = ctx.createLinearGradient(bx, 0, bx + bw, 0); g2.addColorStop(0, '#60a5fa'); g2.addColorStop(1, glow); ctx.fillStyle = g2; rr(ctx, bx, by, Math.max(18, bw * L.count / L.total), 18, 9); ctx.fill();
+    tx('recly.com.br', 540, 1830, 36, 600, '#64748b', 'center', 2);
+  }
+  async function shareAchievement(it) {
+    const L = await list();
+    const cv = h('canvas', { class: 'sharecv story' }); let blob = null;
+    const m = modal([h('h3', null, 'Compartilhar conquista'), h('div', { class: 'sharebox' }, cv), h('div', { class: 'col' },
+      h('button', { class: 'btn primary', onclick: async () => {
+        if (!blob) return; const file = new File([blob], 'recly-conquista.png', { type: 'image/png' });
+        try { if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], text: 'Nova conquista no Recly 🏅' }); return; } } catch (e) { if (e.name === 'AbortError') return; }
+        const a = h('a', { href: URL.createObjectURL(blob), download: 'recly-conquista.png' }); document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+      } }, 'Compartilhar / Salvar imagem'),
+      h('button', { class: 'btn', onclick: () => m.close() }, 'Fechar'))], { full: true });
+    m.el.parentNode.style.zIndex = 120;
+    await drawStory(cv, it, L); cv.toBlob(b => { blob = b; }, 'image/png');
+  }
+
+  // ---------- página de conquistas ----------
+  const fmtDay = ts => new Date(ts).toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: 'numeric' }).replace('.', '');
+  function pips(level) { return h('span', { class: 'ach-pips' }, TIERS.map((t, i) => h('i', { class: i < level ? 'on' : '', style: i < level ? `background:${t.glow}` : '' }))); }
+  async function openPage() {
+    const L = await list();
+    const byTier = TIERS.map((t, i) => L.cats.filter(c => c.level > i).length);
+    const pctAll = L.count / L.total;
+    const nexts = L.cats.filter(c => c.next).sort((a, b) => b.pct - a.pct).slice(0, 3);
+    const catRow = c => {
+      const shown = c.level ? c.tiers[c.level - 1] : c.tiers[0];
+      return h('button', { class: 'ach-row', onclick: () => catSheet(c) },
+        h('span', { class: 'ach-rm', html: medalSVG(shown.tier, c.icon, { size: 58, locked: !c.level, ribbon: false }) }),
+        h('span', { class: 'ach-rt' },
+          h('span', { class: 'ach-rn' }, h('b', null, c.name), c.level ? h('em', { class: 'tc-' + shown.tier.k }, shown.tier.name) : h('em', { class: 'off' }, 'Bloqueada')),
+          h('small', null, c.v(c.val)),
+          c.next ? h('span', { class: 'ach-bar' }, h('i', { style: `width:${(c.pct * 100).toFixed(1)}%;background:linear-gradient(90deg,#60a5fa,${c.next.tier.glow})` })) : null,
+          h('span', { class: 'ach-rf' }, pips(c.level), h('small', null, c.next ? `Próximo: ${c.next.tier.name} · ${c.d(c.next.thr)}` : 'Nível máximo alcançado 🏆'))),
+        h('span', { class: 'nb-chev' }, '›'));
+    };
+    const m = modal([
+      h('div', { class: 'nb-top' }, h('h3', null, 'Conquistas'), h('button', { class: 'btn small', onclick: () => m.close() }, 'Fechar')),
+      h('div', { class: 'ach-hero' },
+        h('div', { class: 'ach-hl' }, h('div', { class: 'ach-big' }, String(L.count), h('span', null, ` / ${L.total}`)), h('div', { class: 'ach-sub' }, 'conquistas desbloqueadas'),
+          h('div', { class: 'ach-bar big' }, h('i', { style: `width:${(pctAll * 100).toFixed(1)}%` }))),
+        h('div', { class: 'ach-tiers' }, TIERS.map((t, i) => h('div', { class: 'ach-tc' }, h('span', { html: medalSVG(t, 'check', { size: 34, ribbon: false, locked: !byTier[i] }) }), h('b', null, byTier[i]), h('small', null, t.name))))),
+      nexts.length ? h('div', { class: 'ach-sec' }, h('h4', null, 'Quase lá'), h('div', { class: 'ach-next' }, nexts.map(c => h('button', { class: 'ach-nc', onclick: () => catSheet(c) },
+        h('span', { html: medalSVG(c.next.tier, c.icon, { size: 44, ribbon: false }) }),
+        h('span', { class: 'ach-nt' }, h('b', null, `${c.name} · ${c.next.tier.name}`), h('small', null, c.d(c.next.thr)),
+          h('span', { class: 'ach-bar' }, h('i', { style: `width:${(c.pct * 100).toFixed(1)}%;background:linear-gradient(90deg,#60a5fa,${c.next.tier.glow})` }))),
+        h('span', { class: 'ach-pct' }, Math.floor(c.pct * 100) + '%'))))) : null,
+      h('div', { class: 'ach-sec' }, h('h4', null, 'Categorias'), h('div', { class: 'ach-list' }, L.cats.map(catRow))),
+      h('div', { class: 'ach-sec' }, h('h4', null, 'Especiais'), h('div', { class: 'ach-grid' }, L.specials.map(s => h('button', { class: 'ach-sp' + (s.done ? '' : ' off'), onclick: () => s.done ? shareAchievement({ type: 'special', s }) : toast(s.d) },
+        h('span', { html: medalSVG({ ring: s.c, disc: s.disc }, s.icon, { size: 74, locked: !s.done }) }), h('b', null, s.name), h('small', null, s.done ? (s.at ? fmtDay(s.at) : 'Desbloqueada') : s.d))))),
+      h('p', { class: 'muted center s' }, 'As conquistas são calculadas no seu aparelho a partir do seu histórico de estudo.')], { full: true });
+  }
+  function catSheet(c) {
+    const m = modal([h('div', { class: 'nb-top' }, h('div', null, h('h3', null, c.name), h('div', { class: 'muted s' }, c.v(c.val))), h('button', { class: 'btn small', onclick: () => m.close() }, 'Fechar')),
+      h('div', { class: 'ach-levels' }, c.tiers.map(t => h('div', { class: 'ach-lv' + (t.done ? '' : ' off') },
+        h('span', { html: medalSVG(t.tier, c.icon, { size: 64, locked: !t.done }) }),
+        h('span', { class: 'ach-lt' }, h('b', { class: t.done ? 'tc-' + t.tier.k : '' }, t.tier.name), h('small', null, c.d(t.thr)), h('small', { class: 'muted' }, t.done ? (t.at ? 'Desbloqueada em ' + fmtDay(t.at) : 'Desbloqueada') : 'Faltam ' + (c.unit ? `${t.thr - c.val} p.p.` : fmt(Math.max(0, Math.ceil(t.thr - c.val)))))),
+        t.done ? h('button', { class: 'btn small', onclick: () => shareAchievement({ type: 'cat', cat: c, tier: t }) }, '📸') : null)))], { full: false });
+  }
+
+  /** Cartão de resumo para a aba Progresso. */
+  async function summaryCard() {
+    const L = await list();
+    const got = [];
+    for (const c of L.cats) if (c.level) got.push({ at: c.tiers[c.level - 1].at || 0, svg: medalSVG(c.tiers[c.level - 1].tier, c.icon, { size: 40, ribbon: false }) });
+    for (const s of L.specials) if (s.done) got.push({ at: s.at || 0, svg: medalSVG({ ring: s.c, disc: s.disc }, s.icon, { size: 40, ribbon: false }) });
+    got.sort((a, b) => b.at - a.at);
+    return h('button', { class: 'card2 ach-card', onclick: openPage },
+      h('div', { class: 'ach-ct' }, h('b', null, '🏅 Conquistas'), h('small', null, `${L.count} de ${L.total} desbloqueadas`),
+        h('span', { class: 'ach-bar' }, h('i', { style: `width:${(L.count * 100 / L.total).toFixed(1)}%` }))),
+      h('div', { class: 'ach-cm' }, got.length ? got.slice(0, 4).map(g => h('span', { html: g.svg })) : h('span', { class: 'muted s' }, 'Estude para ganhar a primeira')),
+      h('span', { class: 'nb-chev' }, '›'));
+  }
+
+  let running = false;
+  /** Chamar depois de estudar / anotar: verifica e comemora. */
+  async function after(onDone) {
+    if (running) return onDone && onDone(false); running = true;
+    try { const f = await check(); if (f.length) { celebrate(f, () => onDone && onDone(true)); return; } onDone && onDone(false); }
+    catch (e) { console.error(e); onDone && onDone(false); } finally { running = false; }
+  }
+  return { TIERS, CATS, SPECIAL, TOTAL, metrics, list, check, celebrate, openPage, summaryCard, after, medalSVG, drawStory, shareAchievement };
+})();
 
 // Aba "Loja": vitrine em 2 colunas + página de produto em tela cheia.
 const money = s => String(s || '').trim();
@@ -2971,9 +3403,10 @@ function accountSheet() {
     const inv = /turma=([A-Za-z0-9]{6,12})/.exec(location.hash);
     if (inv) { Cloud.pendingInvite(inv[1].toUpperCase()); history.replaceState(null, '', location.pathname); }
     shell(); go(inv ? 'groups' : /loja/.test(location.hash) ? 'shop' : 'decks');
-    Cloud.sync();
+    Cloud.sync(); Remind.sync();
+    setTimeout(() => { if (!document.querySelector('.study,.overlay')) Achv.after(); }, 1500);
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
-    document.addEventListener('visibilitychange', () => { if (document.hidden) Cloud.sync(); if (!document.hidden && !document.querySelector('.study') && currentTab === 'decks') refresh(); });
+    document.addEventListener('visibilitychange', () => { if (document.hidden) { Cloud.sync(); Remind.sync(); } if (!document.hidden && !document.querySelector('.study') && currentTab === 'decks') refresh(); });
   } catch (e) {
     console.error(e);
     $('#app').innerHTML = '<div style="padding:24px"><h2>Não foi possível abrir o banco de dados</h2><p>' + esc(e.message || e) + '</p><p>Se você está no modo de navegação privada, saia dele e abra o app novamente.</p></div>';
