@@ -7,7 +7,8 @@
 //                   MAIL_FROM    = Recly <nao-responda@recly.com.br>
 //                   GROUP_PRODUCT_IDS = id(s) do produto "Grupo privado" na Kiwify, separados por vírgula
 //                   APP_URL      = https://recly.com.br/app/
-//   Cron trigger -> "0 12 * * *" (todo dia às 9h de Brasília): avisos e remoções por inatividade
+//   Cron trigger -> "0 * * * *" (toda hora): lembretes no celular + (às 9h de Brasília) avisos e remoções por inatividade
+//   Lembretes: as chaves de notificação (VAPID) são geradas sozinhas na primeira vez; tabelas push/kv também.
 
 const WARN_DAYS = 5, REMOVE_DAYS = 7, MAX_PRIVATE_MEMBERS = 100, TZ_OFFSET_H = -3;
 const enc = new TextEncoder();
@@ -256,6 +257,165 @@ async function sweep(env) {
   return out;
 }
 
+
+// ---------- Lembretes (Web Push) ----------
+// Padrão Web Push (RFC 8030/8291/8292). As chaves VAPID são criadas pelo próprio servidor na
+// primeira vez e guardadas no D1 — nada para configurar. O app manda só: assinatura do aparelho,
+// fuso, horário escolhido e um resumo (cartões pendentes, sequência, último dia de estudo).
+const PUSH_HOSTS = /^(fcm\.googleapis\.com|android\.googleapis\.com|updates\.push\.services\.mozilla\.com|push\.services\.mozilla\.com|web\.push\.apple\.com|[a-z0-9-]+\.notify\.windows\.com|[a-z0-9-]+\.push\.apple\.com)$/i;
+const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const unb64u = s => { s = String(s).replace(/-/g, '+').replace(/_/g, '/'); const bin = atob(s + '='.repeat((4 - s.length % 4) % 4)); return Uint8Array.from(bin, c => c.charCodeAt(0)); };
+const cat = (...arrs) => { const out = new Uint8Array(arrs.reduce((n, a) => n + a.length, 0)); let o = 0; for (const a of arrs) { out.set(a, o); o += a.length; } return out; };
+let pushReady = null;
+function ensurePush(env) {
+  if (!pushReady) pushReady = env.DB.batch([
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS push (endpoint TEXT PRIMARY KEY, p256dh TEXT NOT NULL, auth TEXT NOT NULL, tz TEXT, hour INTEGER DEFAULT 19, streak INTEGER DEFAULT 1, state TEXT, sent_day TEXT, sent_streak TEXT, fails INTEGER DEFAULT 0, created INTEGER, updated INTEGER)'),
+  ]).catch(e => { pushReady = null; throw e; });
+  return pushReady;
+}
+async function vapid(env) {
+  await ensurePush(env);
+  let row = await one(env, "SELECT v FROM kv WHERE k = 'vapid'");
+  if (!row) {
+    const kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+    const jwk = await crypto.subtle.exportKey('jwk', kp.privateKey), pub = b64u(await crypto.subtle.exportKey('raw', kp.publicKey));
+    await run(env, "INSERT OR IGNORE INTO kv (k, v) VALUES ('vapid', ?)", JSON.stringify({ jwk, pub }));
+    row = await one(env, "SELECT v FROM kv WHERE k = 'vapid'");
+  }
+  const v = JSON.parse(row.v);
+  if (!v.key) v.key = await crypto.subtle.importKey('jwk', v.jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  return v;
+}
+async function vapidAuth(env, endpoint) {
+  const v = await vapid(env), aud = new URL(endpoint).origin;
+  const head = b64u(enc.encode(JSON.stringify({ typ: 'JWT', alg: 'ES256' })));
+  const body = b64u(enc.encode(JSON.stringify({ aud, exp: Math.floor(now() / 1000) + 12 * 3600, sub: env.PUSH_SUBJECT || 'https://recly.com.br' })));
+  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, v.key, enc.encode(head + '.' + body));
+  return `vapid t=${head}.${body}.${b64u(sig)}, k=${v.pub}`;
+}
+async function hkdf(salt, ikm, info, bytes) {
+  const k = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, k, bytes * 8));
+}
+/** Criptografa a mensagem para o aparelho (RFC 8291, aes128gcm). `fixed` só é usado em testes. */
+async function encryptPush(sub, text, fixed = {}) {
+  const uaPub = unb64u(sub.p256dh), authSecret = unb64u(sub.auth);
+  const as = fixed.as || await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const asPub = new Uint8Array(await crypto.subtle.exportKey('raw', as.publicKey));
+  const uaKey = await crypto.subtle.importKey('raw', uaPub, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: uaKey }, as.privateKey, 256));
+  const ikm = await hkdf(authSecret, shared, cat(enc.encode('WebPush: info\0'), uaPub, asPub), 32);
+  const salt = fixed.salt || crypto.getRandomValues(new Uint8Array(16));
+  const cek = await hkdf(salt, ikm, enc.encode('Content-Encoding: aes128gcm\0'), 16);
+  const nonce = await hkdf(salt, ikm, enc.encode('Content-Encoding: nonce\0'), 12);
+  const key = await crypto.subtle.importKey('raw', cek, 'AES-GCM', false, ['encrypt']);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, key, cat(enc.encode(text), new Uint8Array([2]))));
+  const rs = new Uint8Array([0, 0, 16, 0]); // 4096
+  return cat(salt, rs, new Uint8Array([asPub.length]), asPub, ct);
+}
+/** Envia uma notificação. Retorna 'ok' | 'gone' | 'fail'. */
+async function sendPush(env, sub, msg, { ttl = 6 * 3600, topic } = {}) {
+  const body = await encryptPush(sub, JSON.stringify(msg));
+  const headers = { Authorization: await vapidAuth(env, sub.endpoint), TTL: String(ttl), 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', Urgency: 'normal' };
+  if (topic) headers.Topic = topic;
+  let r; try { r = await (env.__pushFetch || fetch)(sub.endpoint, { method: 'POST', headers, body }); } catch (e) { return 'fail'; }
+  if (r.status === 404 || r.status === 410) { await run(env, 'DELETE FROM push WHERE endpoint = ?', sub.endpoint); return 'gone'; }
+  if (r.status >= 200 && r.status < 300) { await run(env, 'UPDATE push SET fails = 0 WHERE endpoint = ?', sub.endpoint); return 'ok'; }
+  await run(env, 'UPDATE push SET fails = fails + 1 WHERE endpoint = ?', sub.endpoint);
+  await run(env, 'DELETE FROM push WHERE endpoint = ? AND fails >= 6', sub.endpoint);
+  return 'fail';
+}
+function localNow(tz, ms = now()) {
+  try {
+    const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: tz || 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(ms)).map(x => [x.type, x.value]));
+    return { date: `${p.year}-${p.month}-${p.day}`, hour: +p.hour % 24 };
+  } catch (e) { return { date: brDate(ms), hour: new Date(ms + TZ_OFFSET_H * 3600e3).getUTCHours() }; }
+}
+const addDays = (date, n) => new Date(Date.parse(date) + n * 864e5).toISOString().slice(0, 10);
+function cleanState(s) {
+  s = s && typeof s === 'object' ? s : {};
+  const pend = Array.isArray(s.pend) ? s.pend.slice(0, 7).map(x => Math.max(0, Math.min(99999, x | 0))) : [];
+  return { date: isDate(s.date) ? s.date : null, pend, last: isDate(s.last) ? s.last : null, streak: Math.max(0, Math.min(5000, s.streak | 0)), goal: Math.max(0, Math.min(9999, s.goal | 0)) };
+}
+function readSub(b) {
+  const sub = b.sub || b.subscription || {}, endpoint = String(sub.endpoint || b.endpoint || '');
+  let host = ''; try { const u = new URL(endpoint); if (u.protocol !== 'https:') fail(400, 'Assinatura inválida.'); host = u.hostname; } catch (e) { if (e instanceof HttpError) throw e; fail(400, 'Assinatura inválida.'); }
+  if (!PUSH_HOSTS.test(host) || endpoint.length > 1000) fail(400, 'Serviço de notificação não suportado.');
+  return { endpoint, p256dh: String((sub.keys || {}).p256dh || ''), auth: String((sub.keys || {}).auth || '') };
+}
+const validTz = tz => { try { new Intl.DateTimeFormat('en', { timeZone: tz }); return String(tz).slice(0, 60); } catch (e) { return 'America/Sao_Paulo'; } };
+async function pushSubscribe(env, req, b) {
+  await ensurePush(env);
+  const s = readSub(b);
+  if (unb64u(s.p256dh).length !== 65 || unb64u(s.auth).length < 16) fail(400, 'Assinatura inválida.');
+  await limit(env, 'pushsub:' + (req.headers.get('CF-Connecting-IP') || 'x'), 30, 3600);
+  const hour = Math.max(0, Math.min(23, b.hour | 0)), streak = b.streak === false ? 0 : 1, tz = validTz(b.tz), st = JSON.stringify(cleanState(b.state));
+  await run(env, `INSERT INTO push (endpoint, p256dh, auth, tz, hour, streak, state, fails, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+    ON CONFLICT(endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, tz = excluded.tz, hour = excluded.hour, streak = excluded.streak, state = excluded.state, fails = 0, updated = excluded.updated`,
+    s.endpoint, s.p256dh, s.auth, tz, hour, streak, st, now(), now());
+  return { ok: true };
+}
+async function pushState(env, b) {
+  await ensurePush(env);
+  const s = readSub(b);
+  const r = await run(env, 'UPDATE push SET state = ?, tz = ?, updated = ? WHERE endpoint = ?', JSON.stringify(cleanState(b.state)), validTz(b.tz), now(), s.endpoint);
+  return { ok: true, known: !!(r.meta && r.meta.changes) };
+}
+async function pushUnsubscribe(env, b) { await ensurePush(env); const s = readSub(b); await run(env, 'DELETE FROM push WHERE endpoint = ?', s.endpoint); return { ok: true }; }
+async function pushTest(env, b) {
+  await ensurePush(env);
+  const s = readSub(b);
+  await limit(env, 'pushtest:' + s.endpoint.slice(-40), 5, 3600);
+  const sub = await one(env, 'SELECT * FROM push WHERE endpoint = ?', s.endpoint);
+  if (!sub) fail(404, 'Ative os lembretes primeiro.');
+  const h = String(sub.hour).padStart(2, '0');
+  const r = await sendPush(env, sub, { title: 'Lembretes ativados ✅', body: `Pronto! O Recly vai te lembrar de revisar todo dia às ${h}h.`, tag: 'recly-test', url: './' }, { ttl: 600 });
+  if (r !== 'ok') fail(502, 'Não foi possível entregar a notificação de teste. Tente de novo em instantes.');
+  return { ok: true };
+}
+const DAILY_COPY = {
+  streak: [['🔥 Sequência de {s} dias', '{n} para hoje. Não deixe o fogo apagar!'], ['🔥 {s} dias seguidos', 'Hoje tem {n} te esperando. Bora manter o ritmo?'], ['🔥 Você está há {s} dias firme', 'Faltam só os cartões de hoje: {n}.']],
+  due: [['📚 Hora de revisar', 'Você tem {n} para hoje. Leva só alguns minutos.'], ['🧠 Sua memória agradece', '{n} esperando revisão. Que tal agora?'], ['🎯 Um passo por dia', '{n} para hoje. Constância vence o edital.']],
+  streak0: [['🔥 {s} dias seguidos', 'Faça uma revisão rápida hoje para manter a sequência.']],
+  generic: [['📚 Que tal revisar hoje?', 'Alguns minutos por dia fazem a matéria grudar de vez.'], ['🎯 Seu concurso não espera', 'Abra o Recly e faça uma revisão rápida.']],
+};
+const cardsTxt = n => n == null ? 'cartões' : n === 1 ? '1 cartão' : `${n.toLocaleString('pt-BR')} cartões`;
+/** Decide se e o que enviar para uma assinatura nesta hora. Exportada para testes. */
+function planReminder(sub, ms = now()) {
+  const st = cleanState(JSON.parse(sub.state || '{}')), { date, hour } = localNow(sub.tz, ms);
+  const studied = st.last === date;
+  if (studied) return null;
+  const alive = st.last && st.last === addDays(date, -1) && st.streak >= 2;   // sequência ainda em pé, termina hoje
+  const idle = st.last ? daysBetween(st.last, date) : null;
+  let n = null; if (st.date) { const i = daysBetween(st.date, date); if (i >= 0 && i < st.pend.length) n = st.pend[i]; }
+  const seed = Math.floor(Date.parse(date) / 864e5);
+  const fill = (t, x) => t.replace('{s}', st.streak).replace('{n}', cardsTxt(x));
+  if (hour === sub.hour && sub.sent_day !== date) {
+    if (idle !== null && idle > 60) return null;                 // parou de usar: não insiste
+    if (idle !== null && idle > 14 && idle % 7) return null;      // sumido: só 1 lembrete por semana
+    if (n === 0 && !alive) return null;                           // nada pendente: não incomoda
+    const kind = alive ? (n ? 'streak' : 'streak0') : n ? 'due' : 'generic', c = DAILY_COPY[kind][seed % DAILY_COPY[kind].length];
+    return { kind: 'daily', date, msg: { title: fill(c[0], n), body: fill(c[1], n), tag: 'recly-daily', url: './' } };
+  }
+  if (sub.streak && alive && hour === 21 && sub.hour !== 21 && sub.sent_streak !== date) {
+    return { kind: 'streak', date, msg: { title: `⏰ Sua sequência de ${st.streak} dias acaba hoje`, body: n ? `Faça uma revisão rápida (${cardsTxt(n)}) para não perder.` : 'Uma revisão rápida já mantém a sequência.', tag: 'recly-streak', url: './' } };
+  }
+  return null;
+}
+async function remind(env, ms = now()) {
+  await ensurePush(env);
+  const subs = await all(env, 'SELECT * FROM push');
+  const out = { checked: subs.length, sent: 0, gone: 0 };
+  for (const sub of subs) {
+    const p = planReminder(sub, ms); if (!p) continue;
+    await run(env, p.kind === 'daily' ? 'UPDATE push SET sent_day = ? WHERE endpoint = ?' : 'UPDATE push SET sent_streak = ? WHERE endpoint = ?', p.date, sub.endpoint);
+    const r = await sendPush(env, sub, p.msg, { ttl: 3 * 3600, topic: p.msg.tag });
+    if (r === 'ok') out.sent++; else if (r === 'gone') out.gone++;
+  }
+  return out;
+}
+
 // ---------- Kiwify: compra do "Grupo privado" ----------
 function parseKiwify(p) {
   const ev = norm(p.webhook_event_type || p.event || p.trigger), st = norm(p.order_status);
@@ -293,6 +453,11 @@ export default {
       if (p === '/auth/verify' && M === 'POST') return json(env, await authVerify(env, await body()));
       if (p === '/webhook' && M === 'POST') return json(env, await webhook(env, req, url));
       if (p === '/log' && M === 'GET') { if (!env.HOOK || url.searchParams.get('k') !== env.HOOK) fail(403, 'forbidden'); return json(env, { events: await all(env, 'SELECT * FROM hooklog ORDER BY at DESC LIMIT 30') }); }
+      if (p === '/push/key' && M === 'GET') return json(env, { key: (await vapid(env)).pub });
+      if (p === '/push/subscribe' && M === 'POST') return json(env, await pushSubscribe(env, req, await body()));
+      if (p === '/push/state' && M === 'POST') return json(env, await pushState(env, await body()));
+      if (p === '/push/unsubscribe' && M === 'POST') return json(env, await pushUnsubscribe(env, await body()));
+      if (p === '/push/test' && M === 'POST') return json(env, await pushTest(env, await body()));
       const u = await auth(env, req);
       if (p === '/me' && M === 'GET') return json(env, await listGroups(env, u));
       if (p === '/me' && M === 'POST') return json(env, await setNick(env, u, await body()));
@@ -317,6 +482,12 @@ export default {
       console.log(e && e.stack); return json(env, { error: 'Erro no servidor. Tente de novo.' }, 500);
     }
   },
-  async scheduled(event, env, ctx) { ctx.waitUntil(sweep(env)); },
-  _sweep: sweep, // testes
+  // Cron "0 * * * *" (toda hora): lembretes; às 12h UTC (9h de Brasília) também a limpeza das turmas.
+  // (Se ainda existir o cron antigo "0 12 * * *", ele continua fazendo só a limpeza.)
+  async scheduled(event, env, ctx) {
+    const hr = new Date(event.scheduledTime || now()).getUTCHours();
+    if (event.cron === '0 12 * * *') { ctx.waitUntil(sweep(env)); return; }
+    ctx.waitUntil((async () => { if (hr === 12) await sweep(env); await remind(env, event.scheduledTime || now()); })());
+  },
+  _sweep: sweep, _remind: remind, _plan: planReminder, _encrypt: encryptPush, _vapid: vapid, // testes
 };
