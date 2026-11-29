@@ -451,6 +451,20 @@ h1{font-size:28px;margin:6px 0}h3{margin:4px 0 10px}h4{margin:16px 0 4px;color:v
 .sy-dev>span{font-size:20px}.sy-dev b{flex:1;font-weight:600}.sy-dev b em{font-style:normal;color:var(--mut);font-weight:400}.sy-dev small{color:var(--mut);font-size:12px}
 .sy-login{width:100%;margin-top:12px}
 .sy-card .grid2{margin-top:10px}
+/* caderno: folha branca com linhas de caderno suaves */
+.nb-note{background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:10px 14px 8px;margin-top:10px;box-shadow:0 6px 16px -10px rgba(15,23,42,.25)}
+.nb-note .nb-lbl{color:#64748b;margin:2px 0 4px}
+.nb-note .nb-mini{color:#94a3b8}
+.nb-txt{background-color:transparent;border:0;border-radius:0;color:#1f2937;padding:0 2px;font-size:15.5px;line-height:28px;
+ background-image:repeating-linear-gradient(to bottom,transparent 0,transparent 27px,rgba(100,116,139,.2) 27px,rgba(100,116,139,.2) 28px);background-attachment:local;min-height:56px}
+.nb-ta{background-color:#fff;color:#1f2937;border:1px solid #e5e7eb;line-height:28px;font-size:16px;padding:6px 14px;
+ background-image:repeating-linear-gradient(to bottom,transparent 0,transparent 27px,rgba(100,116,139,.2) 27px,rgba(100,116,139,.2) 28px);background-attachment:local;background-position:0 6px;resize:vertical}
+.nb-ta::placeholder{color:#94a3b8}
+.nb-ta:focus{outline:2px solid color-mix(in srgb,var(--pri) 45%,transparent);outline-offset:1px}
+@media(prefers-color-scheme:dark){
+ .nb-note{background:#fff;border-color:#fff}.nb-note .nb-lbl{color:#64748b}.nb-txt{background-color:transparent;color:#1f2937}
+ .nb-ta{background-color:#fff;color:#1f2937;border-color:#fff}
+}
 
 </style>
 </head>
