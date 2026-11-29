@@ -8,6 +8,7 @@
 //                   GROUP_PRODUCT_IDS = id(s) do produto "Grupo privado" na Kiwify, separados por vírgula
 //                   APP_URL      = https://recly.com.br/app/
 //   Cron trigger -> "0 * * * *" (toda hora): lembretes no celular + (às 9h de Brasília) avisos e remoções por inatividade
+//   Sincronização: tabelas sync/sync_meta/sync_dev são criadas sozinhas na primeira vez.
 //   Lembretes: as chaves de notificação (VAPID) são geradas sozinhas na primeira vez; tabelas push/kv também.
 
 const WARN_DAYS = 5, REMOVE_DAYS = 7, MAX_PRIVATE_MEMBERS = 100, TZ_OFFSET_H = -3;
@@ -225,6 +226,8 @@ async function deleteMe(env, u) {
   const st = [];
   for (const g of owned) st.push(env.DB.prepare('DELETE FROM members WHERE gid = ?').bind(g.id), env.DB.prepare('DELETE FROM removals WHERE gid = ?').bind(g.id), env.DB.prepare('DELETE FROM groups WHERE id = ?').bind(g.id));
   for (const t of ['members', 'progress', 'removals', 'sessions']) st.push(env.DB.prepare(`DELETE FROM ${t} WHERE uid = ?`).bind(u.id));
+  await ensureSync(env);
+  for (const t of ['sync', 'sync_meta', 'sync_dev']) st.push(env.DB.prepare(`DELETE FROM ${t} WHERE uid = ?`).bind(u.id));
   st.push(env.DB.prepare('DELETE FROM users WHERE id = ?').bind(u.id));
   await env.DB.batch(st); return { ok: true };
 }
@@ -257,6 +260,74 @@ async function sweep(env) {
   return out;
 }
 
+
+
+// ---------- Sincronização entre aparelhos ----------
+// Guarda só progresso (nunca o conteúdo dos baralhos). Tipos de registro:
+//   log  -> k = "<aparelho>:<dia>"   revisões feitas naquele aparelho naquele dia (+ estado do cartão depois)
+//   nb   -> k = "<guid>:<ord>"       anotação do caderno (texto; o cartão é mostrado a partir do baralho local)
+//   ach  -> k = "u"                  conquistas desbloqueadas
+//   pref -> k = "goal"               meta diária
+// Cada gravação recebe um número de sequência por usuário; o aparelho pede "tudo depois do nº X".
+const SYNC_KINDS = new Set(['log', 'nb', 'ach', 'pref']), SYNC_MAX_ROW = 1800000, SYNC_MAX_REQ = 4000000;
+let syncReady = null;
+function ensureSync(env) {
+  if (!syncReady) syncReady = env.DB.batch([
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS sync (uid TEXT NOT NULL, kind TEXT NOT NULL, k TEXT NOT NULL, mod INTEGER NOT NULL, data TEXT, seq INTEGER NOT NULL, PRIMARY KEY (uid, kind, k))'),
+    env.DB.prepare('CREATE INDEX IF NOT EXISTS sync_seq ON sync (uid, seq)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS sync_meta (uid TEXT PRIMARY KEY, seq INTEGER DEFAULT 0)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS sync_dev (uid TEXT NOT NULL, dev TEXT NOT NULL, name TEXT, last INTEGER, PRIMARY KEY (uid, dev))'),
+  ]).catch(e => { syncReady = null; throw e; });
+  return syncReady;
+}
+const devId = d => { d = String(d || ''); if (!/^[A-Za-z0-9]{8,32}$/.test(d)) fail(400, 'Aparelho inválido.'); return d; };
+async function touchDev(env, u, dev, name) {
+  await run(env, 'INSERT INTO sync_dev (uid, dev, name, last) VALUES (?, ?, ?, ?) ON CONFLICT(uid, dev) DO UPDATE SET name = COALESCE(excluded.name, sync_dev.name), last = excluded.last',
+    u.id, dev, name ? String(name).slice(0, 40) : null, now());
+}
+async function syncPush(env, u, b) {
+  await ensureSync(env);
+  const dev = devId(b.dev), rows = Array.isArray(b.rows) ? b.rows : [];
+  if (rows.length > 400) fail(413, 'Envie em partes menores.');
+  let bytes = 0; const clean = [];
+  for (const r of rows) {
+    const kind = String(r.kind || ''), k = String(r.k || ''), mod = Math.floor(+r.mod || 0), data = typeof r.data === 'string' ? r.data : JSON.stringify(r.data ?? null);
+    if (!SYNC_KINDS.has(kind) || !k || k.length > 120 || !(mod > 0) || data.length > SYNC_MAX_ROW) fail(400, 'Registro de sincronização inválido.');
+    if (kind === 'log' && !k.startsWith(dev + ':')) fail(403, 'Cada aparelho só grava o próprio diário.');
+    bytes += data.length + k.length; clean.push({ kind, k, mod, data });
+  }
+  if (bytes > SYNC_MAX_REQ) fail(413, 'Envie em partes menores.');
+  await limit(env, 'sync:' + u.id, 600, 3600);
+  const n = clean.length;
+  if (n) await env.DB.batch([
+    env.DB.prepare('INSERT OR IGNORE INTO sync_meta (uid, seq) VALUES (?, 0)').bind(u.id),
+    env.DB.prepare('UPDATE sync_meta SET seq = seq + ? WHERE uid = ?').bind(n, u.id),
+    env.DB.prepare(`INSERT INTO sync (uid, kind, k, mod, data, seq)
+      SELECT ?, json_extract(j.value, '$.kind'), json_extract(j.value, '$.k'), json_extract(j.value, '$.mod'), json_extract(j.value, '$.data'),
+             (SELECT seq FROM sync_meta WHERE uid = ?) - ? + j.key + 1 FROM json_each(?) j WHERE true
+      ON CONFLICT(uid, kind, k) DO UPDATE SET mod = excluded.mod, data = excluded.data, seq = excluded.seq WHERE excluded.mod >= sync.mod`).bind(u.id, u.id, n, JSON.stringify(clean)),
+  ]);
+  await touchDev(env, u, dev, b.name);
+  const m = await one(env, 'SELECT seq FROM sync_meta WHERE uid = ?', u.id);
+  return { ok: true, seq: m ? m.seq : 0, saved: n };
+}
+async function syncPull(env, u, url) {
+  await ensureSync(env);
+  const dev = devId(url.searchParams.get('dev')), since = Math.max(0, parseInt(url.searchParams.get('since') || '0', 10) || 0);
+  const LIM = 80;
+  const m = await one(env, 'SELECT seq FROM sync_meta WHERE uid = ?', u.id), top = m ? m.seq : 0; // lido antes: nada se perde se outro aparelho gravar agora
+  const rows = await all(env, `SELECT kind, k, mod, data, seq FROM sync WHERE uid = ? AND seq > ? AND seq <= ? AND NOT (kind = 'log' AND substr(k, 1, ?) = ?) ORDER BY seq LIMIT ${LIM}`, u.id, since, top, dev.length + 1, dev + ':');
+  const more = rows.length === LIM;
+  const out = { rows, more, seq: more ? rows[rows.length - 1].seq : Math.max(top, since) };
+  if (!since || url.searchParams.get('devices')) out.devices = (await all(env, 'SELECT dev, name, last FROM sync_dev WHERE uid = ? ORDER BY last DESC LIMIT 10', u.id)).map(d => ({ ...d, me: d.dev === dev }));
+  await touchDev(env, u, dev, url.searchParams.get('name'));
+  return out;
+}
+async function syncWipe(env, u) {
+  await ensureSync(env);
+  await env.DB.batch(['sync', 'sync_meta', 'sync_dev'].map(t => env.DB.prepare(`DELETE FROM ${t} WHERE uid = ?`).bind(u.id)));
+  return { ok: true };
+}
 
 // ---------- Lembretes (Web Push) ----------
 // Padrão Web Push (RFC 8030/8291/8292). As chaves VAPID são criadas pelo próprio servidor na
@@ -464,6 +535,9 @@ export default {
       if (p === '/me' && M === 'DELETE') return json(env, await deleteMe(env, u));
       if (p === '/logout' && M === 'POST') { await run(env, 'DELETE FROM sessions WHERE hash = ?', await sha(u.__token)); return json(env, { ok: true }); }
       if (p === '/progress' && M === 'POST') return json(env, await postProgress(env, u, await body()));
+      if (p === '/sync/push' && M === 'POST') return json(env, await syncPush(env, u, await body()));
+      if (p === '/sync/pull' && M === 'GET') return json(env, await syncPull(env, u, url));
+      if (p === '/sync' && M === 'DELETE') return json(env, await syncWipe(env, u));
       if (p === '/groups' && M === 'POST') return json(env, await createGroup(env, u, await body()));
       if (p === '/join' && M === 'POST') return json(env, await joinGroup(env, u, null, await body()));
       const m = /^\/groups\/([\w-]{1,20})(?:\/(join|leave|kick|update))?$/.exec(p);
