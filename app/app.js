@@ -1561,6 +1561,300 @@ const Remind = (() => {
   return { support, enable, disable, update, sync, test, card, maybeAsk, state, prefs };
 })();
 
+// Sincronização entre aparelhos (celular, tablet, computador) pela conta das Turmas.
+// Só o PROGRESSO viaja: revisões, estado de cada cartão, caderno (texto), conquistas e meta.
+// O conteúdo dos baralhos nunca sai do aparelho — cada aparelho importa os seus baralhos.
+// O mesmo cartão é reconhecido em todos os aparelhos pelo identificador da nota (guid do Anki) + nº do cartão.
+const Sync = (() => {
+  const ST_KEY = 'sync';
+  let st = null;                  // { on, dev, name, lastSeq, days:[], nb:{key:tombTs|0}, ach, pref, snap, lastPush, lastPull, devices }
+  let running = null, quiet = false, timer = null, pushTimer = null;
+  const ls = { get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } } };
+  const rid = () => { const a = crypto.getRandomValues(new Uint8Array(12)); return [...a].map(b => 'abcdefghijkmnpqrstuvwxyz23456789'[b % 32]).join(''); };
+  function deviceName() {
+    const ua = navigator.userAgent || '';
+    if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return 'iPad';
+    if (/iPhone/.test(ua)) return 'iPhone';
+    if (/Android/.test(ua)) return /Mobile/.test(ua) ? 'Celular Android' : 'Tablet Android';
+    if (/Windows/.test(ua)) return 'Computador Windows';
+    if (/Macintosh/.test(ua)) return 'Mac';
+    if (/CrOS/.test(ua)) return 'Chromebook';
+    return 'Computador';
+  }
+  async function load() {
+    const r = await new Promise(res => { try { const q = indexedDB.open('meuanki'); q.onsuccess = () => { const db = q.result; try { const g = db.transaction('meta').objectStore('meta').get(ST_KEY); g.onsuccess = () => { res(g.result ? g.result.value : null); db.close(); }; g.onerror = () => { res(null); db.close(); }; } catch (e) { res(null); db.close(); } }; q.onerror = () => res(null); } catch (e) { res(null); } });
+    if (r && Array.isArray(r.days)) r.days = Object.fromEntries(r.days.map(d => [d, 1]));
+    st = { on: false, dev: null, uid: null, name: deviceName(), lastSeq: 0, days: {}, nb: {}, ach: false, pref: false, snap: false, ev: [], ...(r || {}) };
+  }
+  const save = () => Store.put('meta', { key: ST_KEY, value: st });
+  const enabled = () => !!(st && st.on && Cloud.token() && (!st.uid || !Cloud.user() || Cloud.user().id === st.uid));
+
+  // ---------- identificação dos cartões ----------
+  const stOf = c => [c.type, c.queue, c.due, c.ivl, c.factor, c.reps, c.lapses, c.step || 0];
+  function keyOfCard(c) { const n = c && Store.S.notes.get(c.nid); return n && n.guid ? `${n.guid}:${c.ord}` : null; }
+  function cardIndex() { const m = new Map(); for (const c of Store.S.cards.values()) { const k = keyOfCard(c); if (k) m.set(k, c); } return m; }
+
+  // ---------- marcações do que mudou ----------
+  const dayOf = ms => Sched.dayOf(ms / 1000);
+  function markDay(d) { if (!st || !st.on) return; st.days[d] = (st.days[d] || 0) + 1; save(); soon(); }
+  function soon(ms = 4000) { clearTimeout(pushTimer); pushTimer = setTimeout(() => run({ pullFirst: false }), ms); }
+  function wrap() {
+    const S = Store;
+    const answer = S.answerCard;
+    S.answerCard = async (card, rating, timeMs, noSched) => {
+      const r = await answer(card, rating, timeMs, noSched);
+      if (r && r.rev) { r.rev.st = stOf(r.after); r.rev.w = r.wasNew ? 1 : r.wasRev ? 2 : 0; await S.put('revlog', r.rev); markDay(dayOf(r.rev.id)); }
+      return r;
+    };
+    const undo = S.undoAnswer;
+    S.undoAnswer = async rec => { await undo(rec); if (rec && rec.rev) markDay(dayOf(rec.rev.id)); };
+    const event = fn => async (card, ...a) => {
+      await fn(card, ...a);
+      if (!st || !st.on) return;
+      const ts = Date.now(); card.mod = ts / 1000; await S.put('cards', card);
+      st.ev.push({ ts, cid: card.id, st: stOf(card) }); markDay(dayOf(ts));
+    };
+    S.setSuspended = event(S.setSuspended); S.resetCard = event(S.resetCard);
+    const saveA = S.saveAnnotation;
+    S.saveAnnotation = async (card, text, snap) => { const e = await saveA(card, text, snap); const k = keyOfCard(card) || e.key; if (k) { e.key = k; await S.setNotebook(S.S.notebook); if (st && st.on) { st.nb[k] = 0; save(); soon(); } } return e; };
+    const delA = S.deleteAnnotation;
+    S.deleteAnnotation = async id => { const e = S.S.notebook.find(x => x.id === id); await delA(id); const k = e && (e.key || keyOfCard(S.S.cards.get(e.cid))); if (k && st && st.on) { st.nb[k] = Date.now(); save(); soon(); } };
+    const setPref = S.setPref;
+    S.setPref = async (k, v) => {
+      if (k === 'goal' && !quiet) { await setPref('goalMod', Date.now()); if (st && st.on) { st.pref = true; save(); soon(); } }
+      await setPref(k, v);
+      if (k === 'achv' && !quiet && st && st.on) { st.ach = true; save(); soon(); }
+    };
+    // baralho novo importado: pode trazer cartões que já têm progresso na nuvem
+    const bulk = S.bulk;
+    S.bulk = async (o = {}) => {
+      if (o.revlog && o.revlog.length) o.revlog.forEach(r => { if (!r.src) r.src = 'apkg'; });
+      await bulk(o);
+      if (o.cards && o.cards.length && st && st.on) { st.lastSeq = 0; save(); setTimeout(() => run(), 1500); }
+    };
+  }
+
+  // ---------- montar o que enviar ----------
+  async function buildRows(progress) {
+    const rows = [], idx = new Map(); for (const c of Store.S.cards.values()) idx.set(c.id, c);
+    const key = cid => keyOfCard(idx.get(cid));
+    if (Object.keys(st.days).length) {
+      const want = new Set(Object.keys(st.days).map(Number)), byDay = new Map();
+      for (const r of await Store.rawRevlog()) {
+        if (r.src) continue;
+        const d = dayOf(r.id); if (!want.has(d)) continue;
+        const k = key(r.cid); if (!k) continue;
+        (byDay.get(d) || byDay.set(d, []).get(d)).push([r.id, k, r.ease, r.ivl, r.lastIvl, r.factor, r.time || 0, r.type, r.st || 0, r.w || 0]);
+      }
+      for (const e of st.ev) { const d = dayOf(e.ts); if (!want.has(d)) continue; const k = key(e.cid); if (k) (byDay.get(d) || byDay.set(d, []).get(d)).push([e.ts, k, 0, 0, 0, 0, 0, 0, e.st, 0]); }
+      for (const d of want) rows.push({ kind: 'log', k: `${st.dev}:${d}`, mod: Date.now(), data: JSON.stringify(byDay.get(d) || []) });
+    }
+    if (!st.snap) { // primeira vez neste aparelho: foto do estado de todos os cartões já estudados
+      const all = [];
+      for (const c of Store.S.cards.values()) { if (c.queue === 0 && !c.reps) continue; const k = keyOfCard(c); if (k) all.push([Math.round((c.mod || 0) * 1000), k, 0, 0, 0, 0, 0, 0, stOf(c), 0]); }
+      for (let i = 0; i < all.length; i += 1500) rows.push({ kind: 'log', k: `${st.dev}:s${i / 1500}`, mod: Date.now(), data: JSON.stringify(all.slice(i, i + 1500)) });
+    }
+    for (const k of Object.keys(st.nb)) {
+      const e = Store.S.notebook.find(x => x.key === k || keyOfCard(Store.S.cards.get(x.cid)) === k);
+      const data = e ? { text: e.text, created: e.created, updated: e.updated, deck: e.deck || '' } : { del: 1, updated: st.nb[k] || Date.now() };
+      rows.push({ kind: 'nb', k, mod: data.updated, data: JSON.stringify(data) });
+    }
+    if (st.ach) { const a = Store.getPref('achv', null); if (a) rows.push({ kind: 'ach', k: 'u', mod: Date.now(), data: JSON.stringify({ u: a.unlocked || {} }) }); }
+    if (st.pref) rows.push({ kind: 'pref', k: 'goal', mod: Store.getPref('goalMod', Date.now()), data: JSON.stringify({ v: Store.getPref('goal', 50) }) });
+    return rows;
+  }
+  async function push(progress = () => {}) {
+    const rows = await buildRows(progress); if (!rows.length) return 0;
+    const sentDays = { ...st.days }, sentNb = { ...st.nb }, hadSnap = st.snap, evMax = st.ev.length ? st.ev[st.ev.length - 1].ts : 0;
+    let batch = [], bytes = 0, done = 0;
+    const flush = async () => { if (!batch.length) return; await Cloud.api('/sync/push', 'POST', { dev: st.dev, name: st.name, rows: batch }); done += batch.length; progress(done, rows.length); batch = []; bytes = 0; };
+    for (const r of rows) { const sz = r.data.length + 200; if (batch.length && (bytes + sz > 1500000 || batch.length >= 300)) await flush(); batch.push(r); bytes += sz; }
+    await flush();
+    // limpa só o que foi enviado (algo pode ter mudado enquanto enviava)
+    for (const d of Object.keys(sentDays)) if (st.days[d] === sentDays[d]) delete st.days[d]; // dia mudou durante o envio: fica para a próxima
+    for (const k of Object.keys(sentNb)) if (st.nb[k] === sentNb[k]) delete st.nb[k];
+    if (!hadSnap) st.snap = true; st.ach = false; st.pref = false;
+    const cutoff = Date.now() - 45 * 864e5; st.ev = st.ev.filter(e => e.ts > cutoff || e.ts > evMax);
+    st.lastPush = Date.now(); await save();
+    return rows.length;
+  }
+
+  // ---------- receber e mesclar ----------
+  async function pull(progress = () => {}) {
+    let since = st.lastSeq || 0, got = [], first = !since, devices = null;
+    for (let i = 0; i < 400; i++) {
+      const q = await Cloud.api(`/sync/pull?dev=${st.dev}&since=${since}&name=${encodeURIComponent(st.name)}${i === 0 ? '&devices=1' : ''}`);
+      if (q.devices) devices = q.devices;
+      got = got.concat(q.rows); since = q.seq; progress(got.length);
+      if (!q.more) break;
+    }
+    const changed = got.length ? await merge(got) : 0;
+    st.lastSeq = since; st.lastPull = Date.now(); if (devices) st.devices = devices; await save();
+    return { changed, first };
+  }
+  async function merge(rows) {
+    const S = Store.S, idx = cardIndex();
+    let changed = 0;
+    // revisões e estados
+    const logs = rows.filter(r => r.kind === 'log');
+    if (logs.length) {
+      const raw = await Store.rawRevlog(), seen = new Set(), ids = new Set();
+      for (const r of raw) { seen.add(`${r.rk || r.id}|${r.cid}`); ids.add(r.id); }
+      const newRevs = [], best = new Map(), today = Sched.today(), day = Store.ensureDay();
+      for (const row of logs) {
+        const dev = row.k.split(':')[0]; let arr; try { arr = JSON.parse(row.data) || []; } catch (e) { continue; }
+        for (const e of arr) {
+          const [ts, k, ease, ivl, lastIvl, factor, time, type, stt, w] = e; const c = idx.get(k); if (!c) continue;
+          if (ease > 0 && !seen.has(`${ts}|${c.id}`)) {
+            let id = ts; while (ids.has(id)) id++;
+            ids.add(id); seen.add(`${ts}|${c.id}`);
+            newRevs.push({ id, rk: ts, cid: c.id, ease, ivl, lastIvl, factor, time, type, src: dev });
+            if (dayOf(ts) === today) { if (w === 1) day.new[c.did] = (day.new[c.did] || 0) + 1; else if (w === 2) day.rev[c.did] = (day.rev[c.did] || 0) + 1; }
+          }
+          if (stt && (!best.has(c.id) || best.get(c.id)[0] < ts)) best.set(c.id, [ts, stt]);
+        }
+      }
+      if (newRevs.length) { await Store.putMany('revlog', newRevs); await Store.put('meta', { key: 'daily', value: S.daily }); changed += newRevs.length; }
+      const upd = [];
+      for (const [cid, [ts, s]] of best) {
+        const c = S.cards.get(cid); if (!c || ts <= Math.round((c.mod || 0) * 1000)) continue;
+        [c.type, c.queue, c.due, c.ivl, c.factor, c.reps, c.lapses, c.step] = s; c.mod = ts / 1000; c.buried = 0; upd.push(c);
+      }
+      if (upd.length) { await Store.putMany('cards', upd); changed += upd.length; }
+    }
+    // caderno
+    const nbs = rows.filter(r => r.kind === 'nb');
+    if (nbs.length) {
+      let nb = [...S.notebook], touched = false;
+      for (const row of nbs) {
+        let d; try { d = JSON.parse(row.data); } catch (e) { continue; }
+        const c = idx.get(row.k), i = nb.findIndex(x => x.key === row.k || (c && x.cid === c.id));
+        const cur = i >= 0 ? nb[i] : null;
+        if (cur && (cur.updated || 0) >= (d.updated || 0)) continue;
+        if (st.nb[row.k] !== undefined) continue; // mudança local ainda não enviada vence
+        if (d.del) { if (cur) { nb.splice(i, 1); touched = true; } continue; }
+        const e = { id: cur ? cur.id : Store.newId(), cid: c ? c.id : (cur && cur.cid) || null, nid: c ? c.nid : cur && cur.nid, did: c ? c.did : cur && cur.did, key: row.k,
+          deck: (c && S.decks.get(c.did)?.name) || d.deck || (cur && cur.deck) || '', text: d.text, created: d.created || d.updated, updated: d.updated };
+        if (cur && cur.q) Object.assign(e, { q: cur.q, a: cur.a, css: cur.css });
+        if (i >= 0) nb[i] = e; else nb.push(e); touched = true;
+      }
+      if (touched) { await Store.setNotebook(nb); changed++; }
+    }
+    // conquistas (união) e meta diária
+    quiet = true;
+    try {
+      for (const row of rows.filter(r => r.kind === 'ach')) {
+        let d; try { d = JSON.parse(row.data); } catch (e) { continue; }
+        const a = Store.getPref('achv', null) || { unlocked: {} }, U = { ...(a.unlocked || {}) }; let add = false, mine = false;
+        for (const [k, t] of Object.entries(d.u || {})) if (!U[k] || U[k] > t) { U[k] = t; add = true; }
+        for (const k of Object.keys(U)) if (!(d.u || {})[k]) mine = true;
+        if (add) await Store.setPref('achv', { ...a, unlocked: U, since: a.since || Date.now() });
+        if (mine) st.ach = true;
+      }
+      for (const row of rows.filter(r => r.kind === 'pref' && r.k === 'goal')) {
+        let d; try { d = JSON.parse(row.data); } catch (e) { continue; }
+        if (row.mod > Store.getPref('goalMod', 0) && +d.v > 0) { await Store.setPref('goal', +d.v); await Store.setPref('goalMod', row.mod); changed++; }
+      }
+    } finally { quiet = false; }
+    return changed;
+  }
+
+  // ---------- ciclo ----------
+  async function run({ pullFirst = true, force = false } = {}) {
+    if (!enabled()) return null;
+    if (running) return running;
+    if (document.querySelector('.study') && pullFirst) pullFirst = false; // não mexe nos cartões no meio do estudo
+    running = (async () => {
+      try {
+        let res = { changed: 0 };
+        if (pullFirst) res = await pull();
+        await push();
+        if (res.changed && !document.querySelector('.study,.overlay') && typeof refresh === 'function') { refresh(); toast('Progresso sincronizado ✓'); }
+        return res;
+      } catch (e) { if (force) throw e; return null; } finally { running = null; }
+    })();
+    return running;
+  }
+  async function init() {
+    await load(); wrap();
+    const login = Cloud.verify;
+    Cloud.verify = async (...a) => { const u = await login(...a); setTimeout(offerAfterLogin, 900); return u; };
+    listen();
+    if (enabled()) run();
+  }
+  let listening = false;
+  function listen() {
+    if (listening) return; listening = true;
+    document.addEventListener('visibilitychange', () => {
+      if (!enabled()) return;
+      if (document.hidden) run({ pullFirst: false });
+      else if (Date.now() - (st.lastPull || 0) > 20000) run();
+    });
+    timer = setInterval(() => { if (!document.hidden && enabled()) run(); }, 120000);
+  }
+  /** Liga a sincronização (precisa estar logado). Primeira vez: envia histórico e traz o dos outros aparelhos. */
+  async function enable() {
+    if (!Cloud.token()) throw new Error('Entre na sua conta primeiro.');
+    const me = Cloud.user();
+    if (!st.dev || (st.uid && me && st.uid !== me.id)) st.dev = rid(); // outra conta neste aparelho: recomeça
+    st.uid = me ? me.id : null;
+    const days = new Set(); for (const r of await Store.rawRevlog()) if (!r.src) days.add(dayOf(r.id));
+    Object.assign(st, { on: true, name: deviceName(), lastSeq: 0, days: Object.fromEntries([...days].map(d => [d, 1])), snap: false, ach: true, pref: !!Store.getPref('goalMod', 0) });
+    for (const e of Store.S.notebook) { const k = e.key || keyOfCard(Store.S.cards.get(e.cid)); if (k) { e.key = k; st.nb[k] = 0; } }
+    await Store.setNotebook(Store.S.notebook); await save();
+    const b = busy('Preparando sincronização…');
+    try {
+      const r = await pull(n => b.set(`Recebendo progresso dos outros aparelhos… (${n})`));
+      await push((d, t) => b.set(`Enviando seu progresso… ${Math.round(d * 100 / t)}%`));
+      b.close(); listen(); return r;
+    } catch (e) { b.close(); throw e; }
+  }
+  async function disable() { st.on = false; await save(); }
+  async function wipe() { await Cloud.api('/sync', 'DELETE'); Object.assign(st, { on: false, lastSeq: 0, snap: false, days: {}, nb: {}, devices: [] }); await save(); }
+  const status = () => ({ ...st, enabled: enabled(), logged: !!Cloud.token() });
+
+  // ---------- interface (aba Mais) ----------
+  const ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/></svg>';
+  const ago = t => { if (!t) return 'nunca'; const s = (Date.now() - t) / 1000; return s < 60 ? 'agora há pouco' : s < 3600 ? `há ${Math.round(s / 60)} min` : s < 86400 ? `há ${Math.round(s / 3600)} h` : new Date(t).toLocaleDateString('pt-BR'); };
+  const devIcon = n => /iPhone|Celular/.test(n || '') ? '📱' : /iPad|Tablet/.test(n || '') ? '📲' : '💻';
+  function card() {
+    const el = h('div', { class: 'card2 sy-card' });
+    const paint = () => {
+      const s = status(); el.innerHTML = '';
+      el.append(h('div', { class: 'rm-head' }, h('span', { class: 'rm-ic' + (s.enabled ? ' on sy' : ''), html: ICON }),
+        h('div', { class: 'rm-tt' }, h('h3', null, 'Sincronização'), h('small', null, s.enabled ? `Sincronizado ${ago(s.lastPull)}` : 'Celular, tablet e computador com o mesmo progresso')),
+        s.logged ? h('label', { class: 'switch' }, h('input', { type: 'checkbox', checked: s.enabled, 'aria-label': 'Sincronizar entre aparelhos', onchange: async e => {
+          e.target.disabled = true;
+          if (e.target.checked) { try { await enable(); toast('Sincronização ativada ✓'); refresh(); } catch (er) { alertBox(er.message || 'Sem conexão. Tente de novo.', 'Sincronização'); } }
+          else { await disable(); toast('Sincronização desativada neste aparelho'); }
+          paint();
+        } }), h('span', { class: 'sl' })) : null));
+      if (!s.logged) {
+        el.append(h('ul', { class: 'rm-why' }, h('li', null, '🔄 Estude no celular e continue no computador'), h('li', null, '📒 Caderno, conquistas e estatísticas juntos'), h('li', null, '🔒 Seus baralhos não saem do aparelho; só o progresso')),
+          h('button', { class: 'btn primary sy-login', onclick: () => { const m = modal([loginCard(async () => { m.close(); try { await enable(); toast('Sincronização ativada ✓'); } catch (er) { alertBox(er.message, 'Sincronização'); } refresh(); })], { full: true }); } }, 'Entrar com e-mail'));
+      } else if (s.enabled) {
+        const devs = (s.devices || []).slice(0, 6);
+        el.append(devs.length ? h('div', { class: 'sy-devs' }, devs.map(d => h('div', { class: 'sy-dev' }, h('span', null, devIcon(d.name)), h('b', null, d.name || 'Aparelho', d.me ? h('em', null, ' · este') : null), h('small', null, ago(d.last))))) : null,
+          h('p', { class: 'muted s' }, 'Importe os mesmos baralhos em cada aparelho: o progresso de cada cartão aparece sozinho. Baralhos e mídias não são enviados.'),
+          h('div', { class: 'grid2' },
+            h('button', { class: 'btn', onclick: async () => { const b = busy('Sincronizando…'); try { await run({ force: true }); b.close(); toast('Tudo sincronizado ✓'); } catch (er) { b.close(); alertBox(er.message || 'Sem conexão.', 'Sincronização'); } paint(); } }, '🔄 Sincronizar agora'),
+            h('button', { class: 'btn danger', onclick: async () => { if (await confirmBox('Apagar o progresso guardado na nuvem? O que está em cada aparelho continua lá; só a cópia da conta é apagada e a sincronização desliga.', 'Apagar da nuvem', true)) { try { await wipe(); toast('Progresso da nuvem apagado'); } catch (er) { alertBox(er.message); } paint(); } } }, 'Apagar da nuvem')));
+      } else el.append(h('p', { class: 'muted s' }, 'Ative para juntar o progresso de todos os aparelhos em que você entrar com esta conta. Baralhos e mídias não são enviados, só o progresso.'));
+    };
+    paint(); return el;
+  }
+  /** Convite logo depois de entrar na conta (Turmas). */
+  function offerAfterLogin() {
+    if (!st || st.on || st.offered || !Cloud.token()) return;
+    st.offered = true; save();
+    const m = modal([h('div', { class: 'rm-ask' }, h('span', { class: 'rm-ic big on sy', html: ICON }), h('h3', null, 'Usar em vários aparelhos?'),
+      h('p', { class: 'muted' }, 'Ative a sincronização para ter o mesmo progresso no celular, no tablet e no computador. Seus baralhos continuam só no aparelho; viaja apenas o progresso.'),
+      h('div', { class: 'col' }, h('button', { class: 'btn primary big', onclick: async () => { m.close(); try { await enable(); toast('Sincronização ativada ✓'); refresh(); } catch (e) { alertBox(e.message, 'Sincronização'); } } }, 'Ativar sincronização'),
+        h('button', { class: 'btn', onclick: () => m.close() }, 'Agora não')))]);
+  }
+  return { init, enable, disable, wipe, run, status, card, offerAfterLogin, keyOfCard, _merge: merge, _buildRows: buildRows, _state: () => st };
+})();
+
 // Interface: utilitários, lista de baralhos e tela de estudo.
 const $ = (s, el = document) => el.querySelector(s);
 function h(tag, props, ...kids) {
@@ -2032,12 +2326,18 @@ function cardSnap(card) {
   return { q: Render.render(note, model, card, false, opts).html, a: Render.render(note, model, card, true, opts).html, css: model.css || '' };
 }
 /** Usa o cartão atual se ainda existir; senão, a cópia salva na anotação. */
+function cardOfEntry(e) {
+  let c = Store.S.cards.get(e.cid);
+  if (!c && e.key) for (const x of Store.S.cards.values()) if (Sync.keyOfCard(x) === e.key) { c = x; e.cid = x.id; break; }
+  return c || null;
+}
 function entrySnap(e) {
-  const card = Store.S.cards.get(e.cid);
+  const card = cardOfEntry(e);
   const live = card && cardSnap(card);
   if (live) return live;
   if (e.q || e.a) return { q: e.q || '', a: e.a || '', css: e.css || '' };
-  return { q: '', a: e.back || '', css: '' }; // anotações antigas (só verso)
+  if (e.back) return { q: '', a: e.back, css: '' }; // anotações antigas (só verso)
+  return { q: '', a: '<div style="padding:24px 10px;color:#64748b;font-size:17px">📥 Este cartão ainda não está neste aparelho.<br><small>Importe o mesmo baralho aqui para ver a frente e o verso.</small></div>', css: '' };
 }
 const nbText = html => normTxt(Render.stripHTML(html || ''));
 const fmtDate = ts => { const d = new Date(ts); return d.toLocaleDateString('pt-BR', { day: '2-digit', month: 'short' }).replace('.', '') + (d.getFullYear() !== new Date().getFullYear() ? ' ' + d.getFullYear() : ''); };
@@ -2211,7 +2511,7 @@ function openNotebook() {
     }
   }
   function entryCard(e) {
-    const card = Store.S.cards.get(e.cid);
+    const card = cardOfEntry(e);
     return h('article', { class: 'nb-entry' },
       miniCard(entrySnap(e)),
       h('div', { class: 'nb-note' }, h('div', { class: 'nb-lbl' }, h('span', { class: 'nb-mini', html: PENCIL_SVG }), 'Minha anotação'), h('div', { class: 'nb-txt' }, e.text)),
@@ -2343,6 +2643,7 @@ async function viewMore(v) {
   v.append(h('header', { class: 'top' }, h('h1', null, 'Mais')),
     installCard(),
     Remind.card(),
+    Sync.card(),
     h('div', { class: 'card2' }, h('h3', null, 'Backup'),
       h('p', { class: 'muted' }, 'Os dados ficam só neste aparelho. Faça backup de tempos em tempos (e antes de limpar dados do Safari).'),
       h('div', { class: 'col' },
@@ -3131,7 +3432,7 @@ function loginCard(done) {
     h('div', { class: 'gl-hero' }, h('div', { class: 'gl-ic' }, '👥'), h('h2', null, 'Estude em turma'), h('p', null, 'Metas semanais, ranking com apelido e a turma do seu concurso puxando você para estudar todo dia.')),
     h('ul', { class: 'gl-feats' }, h('li', null, '🏆 Ranking semanal por cartões revisados'), h('li', null, '🎯 Meta da turma toda semana'), h('li', null, '🔥 Constância: quem fica 7 dias parado sai da turma'), h('li', null, '🔒 Turmas privadas com amigos')),
     h('div', { class: 'card2' }, h('h3', null, 'Entrar ou criar conta'), step1, step2,
-      h('p', { class: 'muted s' }, 'Sem senha: você recebe um código por e-mail. Seus baralhos continuam só no seu celular; enviamos apenas seu apelido e quantos cartões você estudou por dia. ', h('a', { href: '/privacidade/', target: '_blank' }, 'Política de privacidade'), ' · ', h('a', { href: '/termos/', target: '_blank' }, 'Termos de uso'))));
+      h('p', { class: 'muted s' }, 'Sem senha: você recebe um código por e-mail. Seus baralhos continuam só no seu aparelho; enviamos apenas seu apelido e quantos cartões você estudou por dia (e, se você ligar a sincronização, seu progresso). ', h('a', { href: '/privacidade/', target: '_blank' }, 'Política de privacidade'), ' · ', h('a', { href: '/termos/', target: '_blank' }, 'Termos de uso'))));
 }
 
 function nickCard(me, done) {
@@ -3400,6 +3701,7 @@ function accountSheet() {
 (async function boot() {
   try {
     await Store.init();
+    await Sync.init();
     const inv = /turma=([A-Za-z0-9]{6,12})/.exec(location.hash);
     if (inv) { Cloud.pendingInvite(inv[1].toUpperCase()); history.replaceState(null, '', location.pathname); }
     shell(); go(inv ? 'groups' : /loja/.test(location.hash) ? 'shop' : 'decks');
